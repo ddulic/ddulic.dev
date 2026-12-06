@@ -34,6 +34,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Check katex renderer matches its stylesheet
+        run: node scripts/check-katex.mjs
+
       - name: Run Astro Check
         run: pnpm astro check
 
