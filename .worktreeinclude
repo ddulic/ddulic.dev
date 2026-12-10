@@ -1,0 +1,8 @@
+# Untracked local files a new worktree needs, copied from the main checkout when the
+# worktree is created (~/.claude/scripts/worktree-local-settings.sh, run by the
+# post-checkout hook; Claude Code worktrees read this file too). Plain paths only.
+# Dependencies are installed by the T3 project's "Set up worktree" script.
+# The agent instructions are gitignored here, so a worktree would start without them.
+CLAUDE.md
+AGENTS.md
+.cursorrules
