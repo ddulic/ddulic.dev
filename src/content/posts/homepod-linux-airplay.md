@@ -4,7 +4,7 @@ published: 2026-12-12
 description: "How I made a HomePod mini a normal PipeWire speaker on Linux over AirPlay 2 and, with Claude Code, cut the audio delay from 2 seconds to about 170 ms."
 tags: [Linux, AI, Hardware]
 category: Linux
-draft: true
+draft: false
 ---
 
 I have a HomePod mini on my desk, next to a Linux desktop it has never been able to talk to. My Apple devices play to it over AirPlay without a second thought; Linux just doesn't see it as a speaker. I wanted to fix that, with one requirement I wouldn't bend on: the delay had to be close to zero, because I watch video on that desktop, and a voice that arrives after the lips have moved drives me up the wall.
