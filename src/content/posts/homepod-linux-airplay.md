@@ -14,7 +14,7 @@ I never bought the speaker. The HomePod mini that was already sitting on my desk
 # TL;DR
 
 :::note
-No new speaker needed. A HomePod mini works as a normal PipeWire output on Linux, next to all my Apple devices, at **about 170 ms delay**, and the system volume slider drives the HomePod's own volume. It's a small Python bridge around [pyatv](https://pyatv.dev) running as a systemd user service. If you just want it working, [jump to the setup](#set-it-up-yourself).
+No new speaker needed. A HomePod mini works as a normal PipeWire output on Linux, next to all my Apple devices, at **about 170 ms delay**, and the system volume slider drives the HomePod's own volume. It's a small Python bridge around [pyatv](https://pyatv.dev) running as a systemd user service. If you just want it working, [jump to the setup](#set-it-up-yourself), or grab everything from [the gist](https://gist.github.com/ddulic/ac1139d49fc9a96b4e4a19527c024ada).
 :::
 
 # The speaker I didn't buy
@@ -218,6 +218,29 @@ The takeaway isn't "AI bad". It's simpler than that: **an agent with shell acces
 **To be continued.** Why the webcam light stays off while the mic records, and whether there's a way to make mic use visible on Linux, is a follow-up I'm still working through.
 :::
 
+# One more bug — the HomePod that wouldn't let go
+
+Then, once it was all working, I switched the default output away from the HomePod in the KDE volume tray icon. Audio kept playing on the HomePod. Not the stuff I had been playing to it, either — whatever was playing on the *new* device.
+
+The cause: when the default output changed, PipeWire/WirePlumber helpfully moved the bridge's own capture stream along with it. The `parec` that should read `homepod_airplay.monitor` ended up on the new default device's monitor (`<- alsa_output…hdmi-stereo.monitor`), so the HomePod faithfully played everything that now went to my HDMI output.
+
+The fix is one property on the capture, telling PipeWire to leave it where it is:
+
+```python
+        "parec", "-d", f"{SINK}.monitor", "--raw", "--format=s16be",
+        f"--rate={RATE}", f"--channels={CHANNELS}", "--latency-msec=3",
+        # Pin the capture to our sink. Without this, switching the default output
+        # (e.g. in the KDE tray) moves it to the new device's monitor, and the
+        # HomePod keeps playing whatever now plays there.
+        "--property=node.dont-move=true",
+```
+
+After a switch, the capture now stays on `homepod_airplay.monitor`. The script in the gist already has it.
+
+:::note
+An app you explicitly assigned to the HomePod in the per-app sound settings stays there when the default output changes. That's normal PipeWire behaviour, not this bug.
+:::
+
 # How the AI debugged it
 
 Looking back, the thing that impressed me most (microphone aside) is that it almost never guessed. Every step was backed by something it could check:
@@ -232,6 +255,8 @@ My part was mostly asking questions, saying "that sounds wrong", and turning the
 
 # Set it up yourself
 
+Everything you need is in [this gist](https://gist.github.com/ddulic/ac1139d49fc9a96b4e4a19527c024ada): the bridge script (`homepod_airplay.py`), the systemd user service, the settings drop-in and a README.
+
 Tested with PipeWire 1.6.11, pyatv 0.18.0, srptools 0.2.0 (pinned `<1.0`) and Python 3.12 via `uv`, on a Fedora Atomic / KDE desktop. Nothing is installed system-wide; everything lives in `~`. You need `uv` and PipeWire with `pipewire-pulse` (for `pactl` and `parec`), and the HomePod has to be set up already — that first setup still needs an iPhone or iPad.
 
 ## 1. Find your HomePod
@@ -242,341 +267,25 @@ avahi-browse -rt _airplay._tcp
 
 Note its IP address (`<HOMEPOD_IP>` below) and its `deviceid` (`<HOMEPOD_ID>`). The same ID also shows up as one of the identifiers in the `atvremote scan` output from earlier.
 
-## 2. Install pyatv in its own venv
+## 2. Install
+
+Download the gist's files, then from the folder they're in:
 
 ```bash
 A=~/.local/share/homepod-airplay; mkdir -p $A
 uv venv -q --python 3.12 $A/venv
 uv pip install -q --python $A/venv/bin/python pyatv 'srptools<1.0'
+cp homepod_airplay.py $A/
+mkdir -p ~/.config/systemd/user/homepod-airplay.service.d
+cp homepod-airplay.service ~/.config/systemd/user/
+cp homepod-airplay.conf ~/.config/systemd/user/homepod-airplay.service.d/
 ```
 
-## 3. The bridge script
+The script creates the "HomePod (AirPlay)" sink, waits until something plays into it, streams raw PCM to the HomePod with all the patches above, follows the volume slider, and lets go of the HomePod after 30 seconds of silence so your other devices can use it.
 
-Save this as `~/.local/share/homepod-airplay/homepod_airplay.py`. It creates the "HomePod (AirPlay)" sink, waits until something plays into it, streams raw PCM to the HomePod with the patches above, follows the volume slider, and lets go of the HomePod after 30 seconds of silence so your other devices can use it.
+## 3. Add your HomePod's details
 
-```python
-"""Bridge a PipeWire "HomePod" output to a HomePod over AirPlay 2, low latency.
-
-Creates a virtual sink. While any app plays to it, the sink's audio is
-captured as raw PCM and pushed straight into pyatv's AirPlay sender (no
-encode/decode step). pyatv's default 1.5 s receiver buffer is lowered to
-HOMEPOD_LATENCY_MS, and the capture queue is trimmed so it never builds up.
-After HOMEPOD_IDLE_SECS with nothing playing, the AirPlay session closes so
-other devices can use the HomePod.
-"""
-
-import asyncio
-import json
-import logging
-import os
-import signal
-import subprocess
-
-import pyatv
-import pyatv.protocols.raop as raop_mod
-from pyatv.const import Protocol
-from pyatv.interface import MediaMetadata
-from pyatv.protocols.raop.audio_source import AudioSource
-from pyatv.protocols.raop.protocols import StreamContext
-from pyatv.support.rtsp import RtspSession
-
-HOMEPOD_ID = os.environ["HOMEPOD_ID"]
-HOMEPOD_HOST = os.environ["HOMEPOD_HOST"]
-SINK = os.environ.get("HOMEPOD_SINK", "homepod_airplay")
-LABEL = os.environ.get("HOMEPOD_LABEL", "HomePod (AirPlay)")
-IDLE_SECS = float(os.environ.get("HOMEPOD_IDLE_SECS", "30"))
-LATENCY_MS = int(os.environ.get("HOMEPOD_LATENCY_MS", "250"))
-MAX_QUEUE_MS = int(os.environ.get("HOMEPOD_MAX_QUEUE_MS", "40"))
-PREFILL_MS = int(os.environ.get("HOMEPOD_PREFILL_MS", "15"))
-GRACE_MS = int(os.environ.get("HOMEPOD_GRACE_MS", "4"))
-
-RATE, CHANNELS, SAMPLE_BYTES = 44100, 2, 2
-FRAME_BYTES = CHANNELS * SAMPLE_BYTES
-
-log = logging.getLogger("homepod")
-
-# --- pyatv patches -----------------------------------------------------------
-
-# 1. Receiver buffer: pyatv hard-codes 1.5 s; use our own value.
-_orig_reset = StreamContext.reset
-
-
-def _reset(self):
-    _orig_reset(self)
-    self.latency = int(RATE * LATENCY_MS / 1000)
-
-
-StreamContext.reset = _reset
-
-# 1b. pyatv tells the HomePod at SETUP that the stream's latency is at least
-# 250 ms (latencyMin 11025); the HomePod sizes its buffer from that. Lower it.
-LATENCY_MIN_MS = int(os.environ.get("HOMEPOD_LATENCY_MIN_MS", str(LATENCY_MS)))
-_orig_setup = RtspSession.setup
-
-
-async def _setup(self, headers=None, body=None):
-    if isinstance(body, dict):
-        for stream in body.get("streams", []):
-            if "latencyMin" in stream:
-                stream["latencyMin"] = int(RATE * LATENCY_MIN_MS / 1000)
-    return await _orig_setup(self, headers=headers, body=body)
-
-
-RtspSession.setup = _setup
-
-# 2. Let stream_file() take a ready-made live PCM source instead of a file.
-_orig_open_source = raop_mod.open_source
-
-
-async def _open_source(source, *args, **kwargs):
-    if isinstance(source, AudioSource):
-        return source
-    return await _orig_open_source(source, *args, **kwargs)
-
-
-raop_mod.open_source = _open_source
-
-
-class LivePCMSource(AudioSource):
-    """Raw s16be stereo 44.1 kHz from a subprocess pipe, kept near real time."""
-
-    def __init__(self, reader: asyncio.StreamReader):
-        self.reader = reader
-        self.max_queue = int(RATE * MAX_QUEUE_MS / 1000) * FRAME_BYTES
-        self.prefill = int(RATE * PREFILL_MS / 1000) * FRAME_BYTES
-        self.primed = False
-
-    async def _wait_for(self, nbytes: int, timeout: float) -> None:
-        loop = asyncio.get_running_loop()
-        end = loop.time() + timeout
-        while len(self.reader._buffer) < nbytes and not self.reader.at_eof():
-            if loop.time() >= end:
-                return
-            await asyncio.sleep(0.001)
-
-    async def readframes(self, nframes: int) -> bytes:
-        """Return exactly nframes, on time, never blocking for long.
-
-        pyatv calls this when a packet is due. Blocking here would make every
-        later packet late too, and with a small receiver buffer the HomePod
-        then drops audio. So: keep a small reserve, drop audio that piles up,
-        and fill a short gap with silence instead of waiting.
-        """
-        need = nframes * FRAME_BYTES
-        buf = self.reader._buffer  # bytearray inside StreamReader
-        if not self.primed:
-            await self._wait_for(self.prefill, 1.0)
-            self.primed = True
-        excess = len(buf) - self.max_queue
-        if excess > 0:
-            del buf[: excess - excess % FRAME_BYTES]
-        if len(buf) < need:
-            await self._wait_for(need, GRACE_MS / 1000)
-        if self.reader.at_eof() and not buf:
-            return b""
-        if not buf:
-            return bytes(need)
-        data = await self.reader.read(min(len(buf), need))
-        return data + bytes(need - len(data))
-
-    async def get_metadata(self) -> MediaMetadata:
-        return MediaMetadata(title="Linux", artist="Desktop audio")
-
-    @property
-    def sample_rate(self) -> int:
-        return RATE
-
-    @property
-    def channels(self) -> int:
-        return CHANNELS
-
-    @property
-    def sample_size(self) -> int:
-        return SAMPLE_BYTES
-
-    @property
-    def duration(self) -> int:
-        return 0
-
-
-# --- PipeWire side -----------------------------------------------------------
-
-
-def pactl(*args: str) -> str:
-    return subprocess.run(["pactl", *args], check=True, capture_output=True, text=True).stdout
-
-
-def ensure_sink() -> str | None:
-    """Create the virtual sink if missing; return the module id we loaded."""
-    sinks = json.loads(pactl("-f", "json", "list", "sinks"))
-    if any(s["name"] == SINK for s in sinks):
-        return None
-    mod = pactl(
-        "load-module", "module-null-sink",
-        f"sink_name={SINK}", f"rate={RATE}", f"channels={CHANNELS}",
-        # The monitor ignores the sink volume: audio is sent at full scale and the
-        # slider drives the HomePod's own volume instead (see sink_volume()).
-        f"sink_properties=device.description=\"{LABEL}\" monitor.channel-volumes=false node.latency=128/44100",
-    ).strip()
-    log.info("created sink %s (module %s)", SINK, mod)
-    return mod
-
-
-def sink_volume() -> float | None:
-    """The sink's volume slider as 0-100 for the HomePod (0 when muted)."""
-    sinks = json.loads(pactl("-f", "json", "list", "sinks"))
-    sink = next((s for s in sinks if s["name"] == SINK), None)
-    if sink is None:
-        return None
-    if sink.get("mute"):
-        return 0.0
-    pcts = [int(ch["value_percent"].rstrip("%")) for ch in sink["volume"].values()]
-    return float(min(100, max(pcts)))
-
-
-def sink_active() -> bool:
-    """True when at least one app stream is playing (not paused) into our sink."""
-    sinks = json.loads(pactl("-f", "json", "list", "sinks"))
-    idx = next((s["index"] for s in sinks if s["name"] == SINK), None)
-    if idx is None:
-        return False
-    inputs = json.loads(pactl("-f", "json", "list", "sink-inputs"))
-    return any(i["sink"] == idx and not i.get("corked", False) for i in inputs)
-
-
-# --- AirPlay side ------------------------------------------------------------
-
-_conf = None
-
-
-async def connect():
-    global _conf
-    loop = asyncio.get_running_loop()
-    if _conf is None:
-        confs = await pyatv.scan(loop, hosts=[HOMEPOD_HOST], timeout=3)
-        confs = [c for c in confs if HOMEPOD_ID in c.all_identifiers] or confs
-        if not confs:  # IP changed? fall back to a network-wide search
-            confs = await pyatv.scan(loop, identifier=HOMEPOD_ID, timeout=5)
-        if not confs:
-            raise RuntimeError("HomePod not found on the network")
-        _conf = confs[0]
-        # Only RAOP (audio) is needed; the remote-control channels fail on HomePods.
-        for proto in (Protocol.AirPlay, Protocol.Companion):
-            svc = _conf.get_service(proto)
-            if svc:
-                svc.enabled = False
-    try:
-        return await pyatv.connect(_conf, loop)
-    except Exception:
-        _conf = None  # rescan next time
-        raise
-
-
-async def stream_session():
-    """Stream until the sink has been idle for IDLE_SECS."""
-    proc = await asyncio.create_subprocess_exec(
-        # AirPlay PCM is big-endian (pyatv's own sources byte-swap); capture s16be
-        # directly, or the HomePod plays loud static.
-        "parec", "-d", f"{SINK}.monitor", "--raw", "--format=s16be",
-        f"--rate={RATE}", f"--channels={CHANNELS}", "--latency-msec=3",
-        stdout=asyncio.subprocess.PIPE,
-    )
-    atv = None
-    try:
-        atv = await connect()
-        log.info("streaming to HomePod (latency %d ms)", LATENCY_MS)
-        source = LivePCMSource(proc.stdout)
-        # Set before streaming starts: pyatv stores it and applies it on connect.
-        volume = sink_volume()
-        if volume is not None:
-            await atv.audio.set_volume(volume)
-        stream = asyncio.create_task(
-            atv.stream.stream_file(source, metadata=await source.get_metadata())
-        )
-        idle = 0.0
-        tick = 0.2
-        while not stream.done():
-            await asyncio.sleep(tick)
-            new_volume = sink_volume()
-            if new_volume is not None and new_volume != volume:
-                try:
-                    await atv.audio.set_volume(new_volume)
-                    volume = new_volume
-                    log.info("volume -> %.0f", volume)
-                except Exception as exc:  # retried on the next tick
-                    log.warning("volume change failed: %r", exc)
-            idle = 0.0 if sink_active() else idle + tick
-            if idle >= IDLE_SECS:
-                log.info("idle, closing AirPlay session")
-                break
-        if stream.done():
-            stream.result()  # surface errors
-    finally:
-        if proc.returncode is None:
-            proc.terminate()
-        await proc.wait()
-        if atv:
-            atv.close()
-
-
-async def main():
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    logging.getLogger("pyatv").setLevel(logging.WARNING)
-    # Live audio arrives just in time, so pyatv often runs a few ms "late";
-    # that is well inside the receiver buffer, so don't log it.
-    logging.getLogger("pyatv.protocols.raop.stream_client").setLevel(logging.ERROR)
-    module = ensure_sink()
-    stop = asyncio.Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        asyncio.get_running_loop().add_signal_handler(sig, stop.set)
-    try:
-        while not stop.is_set():
-            ensure_sink()
-            if sink_active():
-                session = asyncio.create_task(stream_session())
-                waiter = asyncio.create_task(stop.wait())
-                await asyncio.wait({session, waiter}, return_when=asyncio.FIRST_COMPLETED)
-                waiter.cancel()
-                if not session.done():
-                    session.cancel()
-                try:
-                    await session
-                except asyncio.CancelledError:
-                    pass
-                except Exception as exc:  # keep the bridge alive
-                    log.warning("session ended with error: %r", exc)
-                    await asyncio.sleep(2)
-            else:
-                await asyncio.sleep(0.25)
-    finally:
-        if module:
-            subprocess.run(["pactl", "unload-module", module], check=False)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
-
-## 4. The systemd user service
-
-`~/.config/systemd/user/homepod-airplay.service`:
-
-```ini
-[Unit]
-Description=Stream the "HomePod (AirPlay)" PipeWire output to the HomePod mini
-After=pipewire-pulse.service
-PartOf=pipewire-pulse.service
-
-[Service]
-ExecStart=%h/.local/share/homepod-airplay/venv/bin/python -I %h/.local/share/homepod-airplay/homepod_airplay.py
-Restart=always
-RestartSec=3
-
-[Install]
-WantedBy=pipewire-pulse.service
-```
-
-And a drop-in with your HomePod's details and the latency settings, `~/.config/systemd/user/homepod-airplay.service.d/latency.conf`:
+Edit `~/.config/systemd/user/homepod-airplay.service.d/homepod-airplay.conf`:
 
 ```ini
 [Service]
@@ -586,7 +295,7 @@ Environment=HOMEPOD_LATENCY_MS=60
 Environment=HOMEPOD_LATENCY_MIN_MS=60
 ```
 
-## 5. Start it
+## 4. Start it
 
 ```bash
 systemctl --user daemon-reload && systemctl --user enable --now homepod-airplay.service
