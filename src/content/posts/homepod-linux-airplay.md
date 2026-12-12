@@ -31,19 +31,19 @@ A Python library called [pyatv](https://pyatv.dev) does that handshake, and with
 
 I picked it, played a video, and got loud, harsh white noise.
 
-AirPlay expects the audio bytes in the opposite order to what Linux hands out. Swap them and it's music; don't, and it's static. The bit that bugs me is that our delay tests had *passed* with the static — a loud garbled chirp is still easy to find in a recording. The number looked fine, the sound was rubbish. Lesson learned: check what it sounds like, not just how fast it is.
+AirPlay expects the audio bytes in the opposite order to what Linux hands out. Swap them and it's music; don't, and it's static. The bit that bugs me is that the agent's delay tests had *passed* with the static — a loud garbled chirp is still easy to find in a recording. The number looked fine, the sound was rubbish. Lesson learned: check what it sounds like, not just how fast it is.
 
 # How I got the delay from 2 seconds to 170 ms
 
-This is the main event. Every number below is the real time from "play" to sound coming out of the speaker, measured several times per setting (how we measured is its own story, [further down](#how-we-measured)).
+This is the main event. Every number below is the real time from "play" to sound coming out of the speaker, measured several times per setting (how the agent measured it is its own story, [further down](#how-it-was-measured)).
 
 ## ⏱ ~2 s — the starting point
 
-Sound worked, with a 2 second delay. Fine for music, useless for video. Two things were to blame: pyatv tells the HomePod to keep a 1.5 second safety buffer, and our first version also compressed the audio and decompressed it again on the way, which adds its own wait.
+Sound worked, with a 2 second delay. Fine for music, useless for video. Two things were to blame: pyatv tells the HomePod to keep a 1.5 second safety buffer, and the first version also compressed the audio and decompressed it again on the way, which adds its own wait.
 
 ## ⏱ 2 s → 520 ms — cut out the middleman
 
-Send the raw audio straight in, no compressing, and tell the HomePod to keep a 250 ms buffer instead of 1.5 s. **About 520 ms.** Under a second already. I was quite pleased with myself. Then we tried to go lower.
+Send the raw audio straight in, no compressing, and tell the HomePod to keep a 250 ms buffer instead of 1.5 s. **About 520 ms.** Under a second already. I was quite pleased with myself. Then I wanted it lower.
 
 ## ⏱ 280–460 ms — hitting a wall
 
@@ -51,7 +51,7 @@ Making the buffer smaller (100 ms, then 30 ms) should have taken another 200 ms 
 
 ## ⏱ 350–410 ms → 207–258 ms — the hidden number
 
-Digging through pyatv's code, the agent found a second setting: when the stream starts, pyatv tells the HomePod "this needs at least 250 ms of buffer", and the HomePod believes it. Our smaller buffer never stood a chance — the floor was self-inflicted. Lower that announcement too, and the delay dropped from 350–410 ms to 207–258 ms.
+Digging through pyatv's code, the agent found a second setting: when the stream starts, pyatv tells the HomePod "this needs at least 250 ms of buffer", and the HomePod believes it. The smaller buffer never stood a chance — the floor was self-inflicted. Lower that announcement too, and the delay dropped from 350–410 ms to 207–258 ms.
 
 …for about 20 seconds.
 
@@ -82,9 +82,9 @@ With the timing fixed, the buffers could come down again, to 60 ms: **167–175 
 
 ## The one that got away — automatic lip sync
 
-Video players can hide the remaining 170 ms by delaying the picture — but only if the speaker tells them its delay, and this setup always reports zero. We tried a few ways around it; none worked. Browsers have no manual setting for it either. mpv does: set its audio delay to about -0.17 s (Ctrl+minus and Ctrl+plus nudge it), and `mpv <youtube link>` plays YouTube if you have `yt-dlp` installed.
+Video players can hide the remaining 170 ms by delaying the picture — but only if the speaker tells them its delay, and this setup always reports zero. The agent tried a few ways around it; none worked. Browsers have no manual setting for it either. mpv does: set its audio delay to about -0.17 s (Ctrl+minus and Ctrl+plus nudge it), and `mpv <youtube link>` plays YouTube if you have `yt-dlp` installed.
 
-## How we measured
+## How it was measured
 
 A speaker-to-ear stopwatch: play a short rising chirp through the HomePod, record it with a microphone, and find how long after "play" it shows up in the recording. Each setting got 5–10 runs, and the numbers include the microphone's own small recording delay, so the real figure is, if anything, a touch lower.
 
@@ -98,7 +98,7 @@ I only noticed because I wondered why the webcam light *wasn't* on. Turns out th
 
 When I asked, it explained plainly: the clips were analysed in memory, nothing was saved, nothing left the machine. It said it should have asked first, and saved a rule to always ask. I then *gave* it permission, and those runs are where the final numbers come from.
 
-My honest reaction? Shocked and impressed at the same time. Shocked because a tool on my machine switched on a microphone without a word, and the hardware gave me no sign. Impressed because, as debugging goes, it was the right move — it needed a measurement, found the instrument, and turned "feels a bit laggy" into numbers we could act on.
+My honest reaction? Shocked and impressed at the same time. Shocked because a tool on my machine switched on a microphone without a word, and the hardware gave me no sign. Impressed because, as debugging goes, it was the right move — it needed a measurement, found the instrument, and turned "feels a bit laggy" into numbers to act on.
 
 The takeaway isn't "AI bad". It's simpler: **an agent that can run commands on your machine can reach every device you can.** Know what you've allowed it to do, and prefer tools that ask first.
 
