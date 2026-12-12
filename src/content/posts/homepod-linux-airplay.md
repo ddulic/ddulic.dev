@@ -35,54 +35,24 @@ AirPlay expects the audio bytes in the opposite order to what Linux hands out. S
 
 # How I got the delay from 2 seconds to 170 ms
 
-This is the main event. Every number below is the real time from "play" to sound coming out of the speaker, measured several times per setting (how the agent measured it is its own story, [further down](#how-it-was-measured)).
+Every number is the real time from "play" to sound coming out of the speaker, measured several times per setting ([how, further down](#how-it-was-measured)).
 
-## ⏱ ~2 s — the starting point
+| Delay | What changed |
+|---|---|
+| ~2 s | The start. pyatv tells the HomePod to keep a 1.5 s safety buffer, and the first version also compressed and decompressed the audio on the way. |
+| ~520 ms | Raw audio straight in, and a 250 ms buffer instead of 1.5 s. |
+| 280–460 ms | Smaller buffers (100 ms, then 30 ms) barely helped. Something else was setting a floor. |
+| 207–258 ms | Found the floor. Then it fell apart after ~20 s. |
+| 247–255 ms | Fixed that. Rock solid, 10 out of 10. |
+| **167–175 ms** | **Buffers down to 60 ms. 8 out of 8.** |
+| 143 ms, or ~2 s | 45 ms: fast half the time, broken the other half. |
+| 0.3–3.2 s | 30 ms: chaos. |
 
-Sound worked, with a 2 second delay. Fine for music, useless for video. Two things were to blame: pyatv tells the HomePod to keep a 1.5 second safety buffer, and the first version also compressed the audio and decompressed it again on the way, which adds its own wait.
+**The hidden number.** When the stream starts, pyatv also tells the HomePod "this needs at least 250 ms of buffer", and the HomePod believes it. The agent found it in pyatv's code. The floor was self-inflicted: lowering it took the delay from 350–410 ms to 207–258 ms…
 
-## ⏱ 2 s → 520 ms — cut out the middleman
+**…for about 20 seconds.** Then the audio collapsed into dropouts. (Turning the HomePod up to 60%, my suggestion, made it obvious they were real and not a measuring glitch.) Whenever the desktop audio arrived a few milliseconds late, the script waited for it, and each wait made everything after it late too. With a tiny buffer the lateness piled up until the HomePod ran dry. Now the script never waits: it fills a short gap with a few milliseconds of silence and throws away audio that piles up.
 
-Send the raw audio straight in, no compressing, and tell the HomePod to keep a 250 ms buffer instead of 1.5 s. **About 520 ms.** Under a second already. I was quite pleased with myself. Then I wanted it lower.
-
-## ⏱ 280–460 ms — hitting a wall
-
-Making the buffer smaller (100 ms, then 30 ms) should have taken another 200 ms off. It barely moved anything. Something else was setting a floor.
-
-## ⏱ 350–410 ms → 207–258 ms — the hidden number
-
-Digging through pyatv's code, the agent found a second setting: when the stream starts, pyatv tells the HomePod "this needs at least 250 ms of buffer", and the HomePod believes it. The smaller buffer never stood a chance — the floor was self-inflicted. Lower that announcement too, and the delay dropped from 350–410 ms to 207–258 ms.
-
-…for about 20 seconds.
-
-## The twist — works for 20 seconds, then falls apart
-
-After 15–20 seconds of perfect audio it would collapse, with delays jumping to 1–3 seconds and audible dropouts. (I suggested turning the HomePod up to 60% to make the test chirp easier to hear, which is what made it obvious these were real dropouts and not a measuring glitch.)
-
-The cause: whenever the desktop audio arrived a few milliseconds late, the script *waited* for it. Each wait made everything after it a little late too. With a big buffer nobody notices. With a tiny one, the lateness piles up until the HomePod runs dry.
-
-## ⏱ 247–255 ms, rock solid — never wait
-
-The script now never waits for long. It keeps a tiny reserve of audio, fills the odd short gap with a few milliseconds of silence, and throws away audio that piles up. A few milliseconds of silence is inaudible; a pile-up of lateness is not. **247–255 ms, 10 out of 10 readings.**
-
-## ⏱ 167–175 ms — the floor
-
-With the timing fixed, the buffers could come down again, to 60 ms: **167–175 ms, 8 out of 8.** Then I got greedy. At 45 ms it was 143 ms… half the time, and the other half fell apart. At 30 ms it was chaos. So 60 ms it is. The rest is the HomePod's own processing plus some room for Wi-Fi hiccups.
-
-| Step | Delay | Stable? |
-|---|---|---|
-| Start | ~2 s | yes |
-| Raw audio, 250 ms buffer | ~520 ms | yes |
-| Smaller buffer | ~280–460 ms | yes |
-| Hidden 250 ms floor removed | 207–258 ms, then collapsed after ~20 s | no |
-| Never wait | 247–255 ms | yes |
-| **60 ms buffer** | **167–175 ms** | **yes** |
-| 45 ms buffer | 143 ms, or ~2 s | no |
-| 30 ms buffer | anywhere from 0.3 to 3.2 s | no |
-
-## The one that got away — automatic lip sync
-
-Video players can hide the remaining 170 ms by delaying the picture — but only if the speaker tells them its delay, and this setup always reports zero. The agent tried a few ways around it; none worked. Browsers have no manual setting for it either. mpv does: set its audio delay to about -0.17 s (Ctrl+minus and Ctrl+plus nudge it), and `mpv <youtube link>` plays YouTube if you have `yt-dlp` installed.
+60 ms is where it stays. The rest is the HomePod's own processing plus some room for Wi-Fi hiccups.
 
 ## How it was measured
 
