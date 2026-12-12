@@ -7,23 +7,19 @@ category: Linux
 draft: true
 ---
 
-It started as a shopping question. I wanted one speaker that works with my Linux desktop *and* my Apple devices, and I had my eye on a Sonos Roam 2. The one requirement I wouldn't bend on: the delay had to be close to zero, because I watch video on that desktop, and a voice that arrives after the lips have moved drives me up the wall.
+I have a HomePod mini on my desk, next to a Linux desktop it has never been able to talk to. My Apple devices play to it over AirPlay without a second thought; Linux just doesn't see it as a speaker. I wanted to fix that, with one requirement I wouldn't bend on: the delay had to be close to zero, because I watch video on that desktop, and a voice that arrives after the lips have moved drives me up the wall.
 
-I never bought the speaker. The HomePod mini already sitting on my desk does the job now, at about 170 ms, with a volume slider that actually works. Getting there took a wall of white noise, a bug that only showed up after 20 seconds, and an AI agent that quietly started listening through my webcam.
+It works now, at about 170 ms, with a volume slider that actually works. Getting there took a wall of white noise, a bug that only showed up after 20 seconds, and an AI agent that quietly started listening through my webcam.
 
 # TL;DR
 
 :::note
-No new speaker needed. A HomePod mini works as a normal sound output on Linux, next to all my Apple devices, at **about 170 ms delay**, and the system volume slider controls the HomePod. It's a small Python script running in the background. If you just want it working, grab it from [the gist](https://gist.github.com/ddulic/ac1139d49fc9a96b4e4a19527c024ada) or [jump to the setup](#set-it-up-yourself).
+A HomePod mini works as a normal sound output on Linux, next to all my Apple devices, at **about 170 ms delay**, and the system volume slider controls the HomePod. It's a small Python script running in the background. If you just want it working, grab it from [the gist](https://gist.github.com/ddulic/ac1139d49fc9a96b4e4a19527c024ada) or [jump to the setup](#set-it-up-yourself).
 :::
 
-# The speaker I didn't buy
+# Why it's harder than it sounds
 
-So, can a Sonos Roam 2 easily connect to Linux, iPadOS, iOS and Mac? The answer was "sort of". Bluetooth works with all of them, but on Fedora you often end up with the lower-quality codec (the better one is left out for patent reasons). Wi-Fi means AirPlay 2, which is great from Apple devices and a pile of workarounds from Linux.
-
-Which raised the better question: can I get the HomePod mini I *already own* to work on Linux?
-
-The catch is that the HomePod mini has no Bluetooth audio — AirPlay is the only way in, and Linux doesn't speak AirPlay 2 out of the box. And AirPlay is built around a big buffer. Apple devices hide that delay by holding the video back to match the audio. Linux can't do that trick, so whatever delay the stream has, you see it.
+The HomePod mini has no Bluetooth audio — AirPlay is the only way in, and Linux doesn't speak AirPlay 2 out of the box. And AirPlay is built around a big buffer. Apple devices hide that delay by holding the video back to match the audio. Linux can't do that trick, so whatever delay the stream has, you see it.
 
 So the real question was how low the delay could go.
 
@@ -168,12 +164,11 @@ To remove it, run `systemctl --user disable --now homepod-airplay` and delete `~
 
 # Gotchas
 
-- Before buying a "works with everything" speaker, check whether the one you own can be bridged. Mine could, and the money stayed in my pocket.
 - The HomePod mini has no Bluetooth audio. AirPlay is the only way in.
 - 60 ms is the lowest setting that held up for me; busy Wi-Fi may need 100.
 - The script patches pyatv's internals, so a pyatv update can break it.
 - An AI agent with access to your machine can use your microphone. Decide up front what it's allowed to touch.
 
-I set out to buy a speaker and ended up with a better one than I would have bought, for nothing, plus a slightly unnerving lesson about what my tools can do. Not a bad trade.
+The HomePod finally plays nicely with every device on my desk, Linux included, plus I got a slightly unnerving lesson about what my tools can do. Not a bad trade.
 
 Thanks for taking the time to read, and stay safe!
