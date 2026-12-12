@@ -154,6 +154,15 @@ export default defineConfig({
 		],
 	},
 	vite: {
+		// Dev and preview servers are reached from the phone through a tailnet
+		// route (https://<host>.ts.net:14390 -> 127.0.0.1:4390), so accept the
+		// proxied .ts.net Host header. Neither setting affects the static build.
+		server: {
+			allowedHosts: [".ts.net"],
+		},
+		preview: {
+			allowedHosts: [".ts.net"],
+		},
 		build: {
 			rollupOptions: {
 				onwarn(warning, warn) {
