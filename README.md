@@ -11,7 +11,7 @@ All commands are run from the root of the project:
 | Command                    | Action                                        |
 |:---------------------------|:----------------------------------------------|
 | `pnpm install`             | Install dependencies                          |
-| `pnpm dev`                 | Start local dev server at `localhost:4321`    |
+| `pnpm dev`                 | Start local dev server at `127.0.0.1:4390`    |
 | `pnpm build`               | Build production site to `./dist/`            |
 | `pnpm preview`             | Preview build locally before deploying        |
 | `pnpm check`               | Run Astro checks for errors                   |
