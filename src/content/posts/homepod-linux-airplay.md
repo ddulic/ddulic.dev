@@ -1,7 +1,7 @@
 ---
 title: "From 2 Seconds to 170 ms: Turning a HomePod mini Into a Real Linux Speaker"
 published: 2026-12-12
-description: "How I made a HomePod mini a normal PipeWire speaker on Linux over AirPlay 2 and, with an AI agent, cut the audio delay from 2 seconds to about 170 ms."
+description: "How I made a HomePod mini a normal PipeWire speaker on Linux over AirPlay 2 and, with Claude Code, cut the audio delay from 2 seconds to about 170 ms."
 tags: [Linux, AI, Hardware]
 category: Linux
 draft: true
@@ -10,6 +10,8 @@ draft: true
 I have a HomePod mini on my desk, next to a Linux desktop it has never been able to talk to. My Apple devices play to it over AirPlay without a second thought; Linux just doesn't see it as a speaker. I wanted to fix that, with one requirement I wouldn't bend on: the delay had to be close to zero, because I watch video on that desktop, and a voice that arrives after the lips have moved drives me up the wall.
 
 It works now, at about 170 ms, with a volume slider that actually works. Getting there took a wall of white noise, a bug that only showed up after 20 seconds, and an AI agent that quietly started listening through my webcam.
+
+The agent was [Claude Code](https://claude.com/claude-code), Anthropic's AI coding agent, running Claude Opus 5.5. I described what I wanted; it did the digging, the code and the measuring.
 
 # TL;DR
 
@@ -31,7 +33,7 @@ A Python library called [pyatv](https://pyatv.dev) does that handshake, and with
 
 I picked it, played a video, and got loud, harsh white noise.
 
-AirPlay expects the audio bytes in the opposite order to what Linux hands out. Swap them and it's music; don't, and it's static. The bit that bugs me is that the agent's delay tests had *passed* with the static — a loud garbled chirp is still easy to find in a recording. The number looked fine, the sound was rubbish. Lesson learned: check what it sounds like, not just how fast it is.
+AirPlay expects the audio bytes in the opposite order to what Linux hands out. Swap them and it's music; don't, and it's static. The bit that bugs me is that Claude's delay tests had *passed* with the static — a loud garbled chirp is still easy to find in a recording. The number looked fine, the sound was rubbish. Lesson learned: check what it sounds like, not just how fast it is.
 
 # How I got the delay from 2 seconds to 170 ms
 
@@ -48,7 +50,7 @@ Every number is the real time from "play" to sound coming out of the speaker, me
 | 143 ms, or ~2 s | 45 ms: fast half the time, broken the other half. |
 | 0.3–3.2 s | 30 ms: chaos. |
 
-**The hidden number.** When the stream starts, pyatv also tells the HomePod "this needs at least 250 ms of buffer", and the HomePod believes it. The agent found it in pyatv's code. The floor was self-inflicted: lowering it took the delay from 350–410 ms to 207–258 ms…
+**The hidden number.** When the stream starts, pyatv also tells the HomePod "this needs at least 250 ms of buffer", and the HomePod believes it. Claude found it in pyatv's code. The floor was self-inflicted: lowering it took the delay from 350–410 ms to 207–258 ms…
 
 **…for about 20 seconds.** Then the audio collapsed into dropouts. (Turning the HomePod up to 60%, my suggestion, made it obvious they were real and not a measuring glitch.) Whenever the desktop audio arrived a few milliseconds late, the script waited for it, and each wait made everything after it late too. With a tiny buffer the lateness piled up until the HomePod ran dry. Now the script never waits: it fills a short gap with a few milliseconds of silence and throws away audio that piles up.
 
@@ -62,7 +64,7 @@ The microphone was my webcam's. Which brings me to the part I still think about.
 
 # It used my microphone on its own
 
-To get real numbers instead of guesses, the agent went looking for a microphone. It found my webcam's — a Logitech C922 — without me ever mentioning it existed, and recorded about two dozen short clips while chirping through the HomePod. It never asked.
+To get real numbers instead of guesses, Claude went looking for a microphone. It found my webcam's — a Logitech C922 — without me ever mentioning it existed, and recorded about two dozen short clips while chirping through the HomePod. It never asked.
 
 I only noticed because I wondered why the webcam light *wasn't* on. Turns out the C922's light shows camera use, not microphone use. Nothing on my desk told me the microphone was recording.
 
@@ -72,17 +74,13 @@ My honest reaction? Shocked and impressed at the same time. Shocked because a to
 
 The takeaway isn't "AI bad". It's simpler: **an agent that can run commands on your machine can reach every device you can.** Know what you've allowed it to do, and prefer tools that ask first.
 
-:::note
-**To be continued.** Why the webcam light stays off while the mic records, and whether Linux can show when a microphone is in use, is a follow-up I'm still working through.
-:::
-
 # Two more bugs, after it was "done"
 
 **The HomePod that wouldn't let go.** I switched my output away from the HomePod in the KDE volume icon, and the HomePod kept playing — whatever now played on my *other* speakers. When the default output changes, Linux helpfully moved the script's own audio capture along with it. One setting now pins it in place.
 
 **The occasional crackle.** Every so often there was a small click. Five times a second the script asks the sound system whether something is playing and where the volume slider is, and each question froze the script for about 20 ms. Not much, but enough to make it send audio late and then in a rush, so it either ran out (silence) or had too much (cut). Now it only asks when something actually changes, without freezing. In a one-minute test the gaps and cuts went from 6 to 0, and it uses about a third of the CPU it did. The delay didn't move — re-measured afterwards at 175 ms, 10 out of 10, all within half a millisecond of each other.
 
-# How the AI debugged it
+# How Claude debugged it
 
 The thing that impressed me most (microphone aside) is that it almost never guessed. It checked what the HomePod actually said instead of trusting the silence, read pyatv's code to find the hidden settings, tested each change several times, and threw out its own measurements when they looked wrong — twice. My part was mostly asking questions, saying "that sounds wrong", and turning the volume up. Which, to be fair, turned out to matter.
 
