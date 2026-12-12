@@ -51,7 +51,7 @@ Making the buffer smaller (100 ms, then 30 ms) should have taken another 200 ms 
 
 ## ⏱ 350–410 ms → 207–258 ms — the hidden number
 
-Digging through pyatv's code, the agent found a second setting: when the stream starts, pyatv tells the HomePod "this needs at least 250 ms of buffer", and the HomePod believes it. Our smaller buffer never stood a chance — the floor was self-inflicted. Lower that announcement too, and the delay nearly halved.
+Digging through pyatv's code, the agent found a second setting: when the stream starts, pyatv tells the HomePod "this needs at least 250 ms of buffer", and the HomePod believes it. Our smaller buffer never stood a chance — the floor was self-inflicted. Lower that announcement too, and the delay dropped from 350–410 ms to 207–258 ms.
 
 …for about 20 seconds.
 
@@ -86,7 +86,7 @@ Video players can hide the remaining 170 ms by delaying the picture — but only
 
 ## How we measured
 
-A speaker-to-ear stopwatch: play a short rising chirp through the HomePod, record it with a microphone, and find how long after "play" it shows up in the recording.
+A speaker-to-ear stopwatch: play a short rising chirp through the HomePod, record it with a microphone, and find how long after "play" it shows up in the recording. Each setting got 5–10 runs, and the numbers include the microphone's own small recording delay, so the real figure is, if anything, a touch lower.
 
 The microphone was my webcam's. Which brings me to the part I still think about.
 
