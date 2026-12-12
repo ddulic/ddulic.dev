@@ -110,7 +110,7 @@ The takeaway isn't "AI bad". It's simpler: **an agent that can run commands on y
 
 **The HomePod that wouldn't let go.** I switched my output away from the HomePod in the KDE volume icon, and the HomePod kept playing — whatever now played on my *other* speakers. When the default output changes, Linux helpfully moved the script's own audio capture along with it. One setting now pins it in place.
 
-**The occasional crackle.** Every so often there was a small click. Five times a second the script asks the sound system whether something is playing and where the volume slider is, and each question froze the script for about 20 ms. Not much, but enough to make it send audio late and then in a rush, so it either ran out (silence) or had too much (cut). Now it only asks when something actually changes, without freezing. In a one-minute test the gaps and cuts went from 6 to 0, and it uses about a third of the CPU it did.
+**The occasional crackle.** Every so often there was a small click. Five times a second the script asks the sound system whether something is playing and where the volume slider is, and each question froze the script for about 20 ms. Not much, but enough to make it send audio late and then in a rush, so it either ran out (silence) or had too much (cut). Now it only asks when something actually changes, without freezing. In a one-minute test the gaps and cuts went from 6 to 0, and it uses about a third of the CPU it did. The delay didn't move — re-measured afterwards at 175 ms, 10 out of 10, all within half a millisecond of each other.
 
 # How the AI debugged it
 
