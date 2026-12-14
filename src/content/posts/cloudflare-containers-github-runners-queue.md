@@ -9,14 +9,14 @@ draft: false
 
 I run self-hosted GitHub Actions runners on Cloudflare Containers. For a while, CI jobs would sit at "Queued" for 8 to 18 minutes before anything happened, while the same runs on other runners started in seconds. Nothing was failing. The jobs just… waited.
 
-Most of that wait turned out to be my fault, which is the good news, because my fault is fixable. The last bit isn't mine, and I spent a while proving that before I believed it.
+Most of that wait turned out to be my fault, which is the good news, because my fault is fixable. The last bit isn't in my code, and it took me two wrong guesses to find out whose it is.
 
 # TL;DR
 
 :::note
 - Two bugs were mine: a boot gate that asked the wrong question, and runner names that collided.
 - Fixing them took the **median queue wait to 14–18 s**.
-- What's left, about 2 minutes on big fan-out runs, is **Cloudflare running out of spare container capacity**. Jittered retries didn't move it.
+- What's left, about 2 minutes on big fan-out runs, most likely comes from **Cloudflare's warm pool for my app running dry**. It keeps about 5 instances ready, and every start past those waits a minute or two. Jittered retries didn't move it.
 - Containers land on three CPU clock tiers, and the slow one makes the same job **up to about 1.6× slower, and dearer by the same factor**.
 :::
 
@@ -117,7 +117,23 @@ Here's a 12-job run. All 12 jobs were queued at 17:41:40. Four containers were p
 <figure class="rq-fig"><svg viewBox="0 0 520 214" role="img" aria-label="Timeline: a 12-job run queued all its jobs at 17:41:40, placed 4 within 25 seconds, then the rest in two waves at 17:43:07 and 17:44:04. A second run from another repo queued at 17:42:15 and nothing was placed until 17:43:34."><line x1="130" y1="20" x2="130" y2="186" class="g"/><line x1="192.5" y1="20" x2="192.5" y2="186" class="g"/><line x1="255" y1="20" x2="255" y2="186" class="g"/><line x1="317.5" y1="20" x2="317.5" y2="186" class="g"/><line x1="380" y1="20" x2="380" y2="186" class="g"/><line x1="442.5" y1="20" x2="442.5" y2="186" class="g"/><line x1="505" y1="20" x2="505" y2="186" class="g"/><text x="192.5" y="206" class="s" text-anchor="middle">17:42</text><text x="317.5" y="206" class="s" text-anchor="middle">17:43</text><text x="442.5" y="206" class="s" text-anchor="middle">17:44</text><line x1="130" y1="186" x2="505" y2="186" class="ax"/><text x="0" y="74" class="t" text-anchor="start">Big run</text><text x="0" y="91" class="s" text-anchor="start">12 jobs</text><line x1="150.8" y1="70" x2="450.8" y2="70" class="n" stroke-dasharray="3 4"/><rect x="150.8" y="63" width="52.1" height="14" rx="4" class="a"/><text x="150.8" y="54" class="s" text-anchor="start">all queued 17:41:40</text><text x="150.8" y="95" class="s" text-anchor="start">4 placed ≤ 25 s</text><rect x="329.1" y="59" width="6" height="22" rx="3" class="a"/><text x="332.1" y="95" class="s" text-anchor="middle">17:43:07</text><rect x="447.8" y="59" width="6" height="22" rx="3" class="a"/><text x="450.8" y="95" class="s" text-anchor="middle">17:44:04</text><text x="0" y="149" class="t" text-anchor="start">Second run</text><text x="0" y="166" class="s" text-anchor="start">other repo</text><line x1="223.8" y1="145" x2="388.3" y2="145" class="n" stroke-dasharray="3 4"/><circle cx="223.8" cy="145" r="5" fill="none" class="lb" stroke-width="2"/><text x="223.8" y="170" class="s" text-anchor="middle">queued 17:42:15</text><rect x="385.3" y="134" width="6" height="22" rx="3" class="a"/><text x="388.3" y="170" class="s" text-anchor="middle">first placed 17:43:34</text><text x="306" y="131" class="s" text-anchor="middle">nothing placed</text></svg><figcaption>Two real runs from the Worker logs. Blue marks are container placements; dashed lines are jobs waiting for capacity.</figcaption></figure>
 <!-- /fig:timeline -->
 
-That's not my sweep. **That's Cloudflare having no spare instance to give me**, and my retries landing in two synchronized waves when it did.
+That's not my sweep. **That's Cloudflare having no instance ready for me**, and my retries landing in two synchronized waves when one was.
+
+## Whose limit, though?
+
+That error is less specific than it looks. The `@cloudflare/containers` library's own message for it says it's "likely because you have reached your max concurrent instance count", which for me is `"max_instances": 50`. A big run is 12–13 jobs plus whatever else happens to be running, nowhere near 50. "Cloudflare is out of machines" didn't fit either: the misses came in the same shape every time.
+
+The Containers API had a better answer. My container application reports this:
+
+```text
+max_instances: 50
+instances: 5
+health.instances: active 1, healthy 4
+```
+
+The API describes `instances` as the "number of deployments to create". As far as I can tell, Cloudflare keeps about 5 instances of my image prepared and waiting. A big run takes those in its first 20 seconds, and every start after that waits for a new instance to be prepared, which takes a minute or two. Four placed within 25 seconds, about 6 at the start of every big run, the rest in waves: that's a pool of 5 draining and refilling.
+
+I'm calling this the likely explanation, not a proven one. Cloudflare's docs only say it "prepares capacity for new instances" [4], not how many, and I haven't found a documented way to ask for more.
 
 # Jitter: right idea, no win
 
@@ -147,7 +163,7 @@ The wait times didn't care. After jitter, over 587 jobs: median 18 s, p90 125 s,
 
 Two reasons, as far as I can tell:
 
-1. **Cloudflare frees instances in chunks**, roughly 6 at a time from what I see. Spreading my requests out doesn't help if there's nothing to place them on until the next chunk shows up.
+1. **The warm pool refills in chunks**, roughly 5 or 6 at a time from what I see. Spreading my requests out doesn't help if there's nothing to place them on until the next chunk is ready.
 2. **My consumer runs one batch at a time** (`max_concurrency: 1`), and it has to, so the pool gate counts correctly. Retries that come due *during* a batch all get delivered together in the next one. The jitter is real, and then the batching squashes it back down.
 
 My favourite example: 7 boots landed in the same second, 10:36:37, even though their delays were nicely spread out. That's the batching.
@@ -156,7 +172,7 @@ My favourite example: 7 boots landed in the same second, 10:36:37, even though t
 <figure class="rq-fig"><svg viewBox="0 0 520 200" role="img" aria-label="Schematic: seven retries come due at different times while the consumer is busy with one batch. All seven are delivered together when the next batch starts."><text x="0" y="40" class="t" text-anchor="start">Retry due</text><text x="0" y="57" class="s" text-anchor="start">(jittered)</text><text x="0" y="108" class="t" text-anchor="start">Consumer</text><text x="0" y="125" class="s" text-anchor="start">batch running</text><text x="0" y="176" class="t" text-anchor="start">Delivered</text><line x1="140" y1="36" x2="505" y2="36" class="g"/><line x1="140" y1="172" x2="505" y2="172" class="g"/><rect x="140" y="104" width="324" height="12" rx="4" fill="currentColor" fill-opacity=".18"/><text x="305" y="98" class="s" text-anchor="middle">one batch at a time (max_concurrency: 1)</text><path d="M150,42 C150,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="150" cy="36" r="5" class="a"/><path d="M190,42 C190,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="190" cy="36" r="5" class="a"/><path d="M235,42 C235,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="235" cy="36" r="5" class="a"/><path d="M268,42 C268,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="268" cy="36" r="5" class="a"/><path d="M310,42 C310,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="310" cy="36" r="5" class="a"/><path d="M352,42 C352,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="352" cy="36" r="5" class="a"/><path d="M395,42 C395,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="395" cy="36" r="5" class="a"/><rect x="462" y="158" width="16" height="28" rx="4" class="a"/><text x="456" y="192" class="s" text-anchor="end">all 7 in the next batch</text><text x="505" y="20" class="s" text-anchor="end">time →</text></svg><figcaption>Schematic, not to scale: retries spread out, then land together in the next batch.</figcaption></figure>
 <!-- /fig:batching -->
 
-On the upside, the retries cost nothing: a failed placement bills nothing, because no container ever runs. And about a third of big runs started entirely within 25 seconds — those are the runs that happened to arrive when capacity was available.
+On the upside, the retries cost nothing: a failed placement bills nothing, because no container ever runs. And about a third of big runs started entirely within 25 seconds — those are the runs that happened to arrive when the warm pool was full.
 
 So I'm keeping the jitter. It's the right thing to do and it's free. It just isn't the fix, because the thing it fixes isn't the bottleneck.
 
@@ -216,12 +232,13 @@ The second one is about deploys. The hooks are written out by the entrypoint scr
 - **Delete what you mint.** JIT registrations exist before containers do, and nothing cleans them up for you.
 - **Log the hardware in CI.** "Sometimes slower" was three CPU tiers I'd never have spotted otherwise.
 - **Measure before you tune retries.** Jitter was the textbook fix for the textbook symptom. It spread the retries out and left the waits exactly where they were, because the bottleneck was somewhere else.
-- **Some floors belong to the platform.** Once the logs say "no container instance", there's nothing left to fix in my Worker.
+- **Find out which limit you're hitting.** "No container instance" is the same error whether you've hit `max_instances`, Cloudflare is short on machines, or the warm pool is empty. The application's `instances` and `health` fields in the Containers API tell you more than the error does.
 
-The queue went from "go make a coffee" to "barely noticeable" for most runs, and I now know exactly which last two minutes aren't mine. I'll take that.
+The queue went from "go make a coffee" to "barely noticeable" for most runs, and I now know the last two minutes are a warm pool of 5, not my Worker. I'll take that.
 
 Thanks for taking the time to read, and stay safe!
 
 - [1] [Cloudflare Containers pricing](https://developers.cloudflare.com/containers/pricing/)
 - [2] [Getting to the Core: Benchmarking Cloudflare's Latest Server Hardware](https://blog.cloudflare.com/getting-to-the-core/)
 - [3] [Analysis of the EPYC 145% performance gain in Cloudflare Gen 12 servers](https://blog.cloudflare.com/analysis-of-the-epyc-145-performance-gain-in-cloudflare-gen-12-servers)
+- [4] [Containers architecture](https://developers.cloudflare.com/containers/platform-details/architecture/)
