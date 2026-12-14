@@ -1,7 +1,7 @@
 ---
 title: "Why My CI Jobs Sat Queued for 15 Minutes on Cloudflare Containers"
 published: 2026-12-13
-description: "How I cut GitHub Actions queue waits on Cloudflare Containers from up to 18 minutes to an 18 s median, and the capacity floor and CPU lottery left over."
+description: "How I cut GitHub Actions queue waits on Cloudflare Containers from up to 18 minutes to an 18 s median, and the warm-pool floor that's left over."
 tags: [Cloudflare, CI/CD, DevOps]
 category: CI/CD
 draft: false
@@ -17,7 +17,6 @@ Most of that wait turned out to be my fault, which is the good news, because my 
 - Two bugs were mine: a boot gate that asked the wrong question, and runner names that collided.
 - Fixing them took the **median queue wait to 14–18 s**.
 - What's left, about 2 minutes on big fan-out runs, most likely comes from **Cloudflare's warm pool for my app running dry**. It keeps about 5 instances ready, and every start past those waits a minute or two. Jittered retries didn't move it.
-- Containers land on three CPU clock tiers, and the slow one makes the same job **up to about 1.6× slower, and dearer by the same factor**.
 :::
 
 <!-- fig:queue -->
@@ -133,7 +132,7 @@ health.instances: active 1, healthy 4
 
 The API describes `instances` as the "number of deployments to create". As far as I can tell, Cloudflare keeps about 5 instances of my image prepared and waiting. A big run takes those in its first 20 seconds, and every start after that waits for a new instance to be prepared, which takes a minute or two. Four placed within 25 seconds, about 6 at the start of every big run, the rest in waves: that's a pool of 5 draining and refilling.
 
-I'm calling this the likely explanation, not a proven one. Cloudflare's docs only say it "prepares capacity for new instances" [4], not how many, and I haven't found a documented way to ask for more.
+I'm calling this the likely explanation, not a proven one. Cloudflare's docs only say it "prepares capacity for new instances" [1], not how many, and I haven't found a documented way to ask for more.
 
 # Jitter: right idea, no win
 
@@ -176,80 +175,17 @@ On the upside, the retries cost nothing: a failed placement bills nothing, becau
 
 So I'm keeping the jitter. It's the right thing to do and it's free. It just isn't the fix, because the thing it fixes isn't the bottleneck.
 
-# The CPU lottery
-
-While I was in there, I wanted to know why the same job sometimes took much longer than other times. So the container entrypoint now writes two job hooks, exported as `ACTIONS_RUNNER_HOOK_JOB_STARTED` and `ACTIONS_RUNNER_HOOK_JOB_COMPLETED`, which put the hardware into every CI log:
-
-```text
-[runner-hw] cpu="AMD EPYC" mhz=2549.998 nproc=1 quota=none
-[runner-hw] job cpu: busy=98% steal=0% over 256s
-```
-
-Every container reports just "AMD EPYC". Steal is 0–2% everywhere, so nobody else is eating my CPU time. But the clock speed comes in three tiers:
-
-| Clock | Jobs | Test-DB template build |
-|---|---|---|
-| ~2.55 GHz | 36 | 4.2–4.8 s |
-| ~2.25 GHz | 13 | 6.3 s |
-| ~2.0 GHz | 31 | 7.4–9.9 s |
-
-The same test shard, fast host vs slow host, is 1.3 to 1.6× slower on the slow tier:
-
-<!-- fig:shards -->
-<figure class="rq-fig"><svg viewBox="0 0 520 206" role="img" aria-label="Same test shard: 273 s vs 433 s, 332 s vs 424 s, and 304 s vs 440 s on a 2.55 GHz host versus a 2.0 GHz host, 1.28 to 1.59 times slower."><circle cx="150" cy="16" r="5" class="a"/><text x="160" y="20" class="s" text-anchor="start">~2.55 GHz host</text><circle cx="290" cy="16" r="5" class="b"/><text x="300" y="20" class="s" text-anchor="start">~2.0 GHz host</text><line x1="150" y1="36" x2="150" y2="176" class="g"/><text x="150" y="196" class="s" text-anchor="middle">250 s</text><line x1="226.2" y1="36" x2="226.2" y2="176" class="g"/><text x="226.2" y="196" class="s" text-anchor="middle">300 s</text><line x1="302.4" y1="36" x2="302.4" y2="176" class="g"/><text x="302.4" y="196" class="s" text-anchor="middle">350 s</text><line x1="378.6" y1="36" x2="378.6" y2="176" class="g"/><text x="378.6" y="196" class="s" text-anchor="middle">400 s</text><line x1="454.8" y1="36" x2="454.8" y2="176" class="g"/><text x="454.8" y="196" class="s" text-anchor="middle">450 s</text><line x1="150" y1="176" x2="470" y2="176" class="ax"/><text x="0" y="69" class="t" text-anchor="start">Shard run 1</text><text x="110" y="69" class="s" text-anchor="end">1.59×</text><line x1="185" y1="64" x2="428.9" y2="64" class="n" stroke-width="2"/><circle cx="185" cy="64" r="6" class="a"/><circle cx="428.9" cy="64" r="6" class="b"/><text x="185" y="53" class="s" text-anchor="middle">273 s</text><text x="428.9" y="53" class="s" text-anchor="middle">433 s</text><text x="0" y="111" class="t" text-anchor="start">Shard run 2</text><text x="110" y="111" class="s" text-anchor="end">1.28×</text><line x1="275" y1="106" x2="415.1" y2="106" class="n" stroke-width="2"/><circle cx="275" cy="106" r="6" class="a"/><circle cx="415.1" cy="106" r="6" class="b"/><text x="275" y="95" class="s" text-anchor="middle">332 s</text><text x="415.1" y="95" class="s" text-anchor="middle">424 s</text><text x="0" y="153" class="t" text-anchor="start">Shard run 3</text><text x="110" y="153" class="s" text-anchor="end">1.45×</text><line x1="232.3" y1="148" x2="439.5" y2="148" class="n" stroke-width="2"/><circle cx="232.3" cy="148" r="6" class="a"/><circle cx="439.5" cy="148" r="6" class="b"/><text x="232.3" y="137" class="s" text-anchor="middle">304 s</text><text x="439.5" y="137" class="s" text-anchor="middle">440 s</text></svg><figcaption>The same test shard on the fastest and the slowest tier.</figcaption></figure>
-<!-- /fig:shards -->
-
-You pay the same per second whichever tier you get, so the slow tier simply costs more per job. Here's what Cloudflare charges [1]:
-
-| Resource | Price | Billed |
-|---|---|---|
-| CPU | \$0.00002 per vCPU-second | on active use |
-| Memory | \$0.0000025 per GiB-second | while the container runs |
-| Disk | \$0.00000007 per GB-second | while the container runs |
-
-For my standard-2 containers (1 vCPU, 6 GiB, 12 GB disk), the shard above costs:
-
-- about **\$0.010** on a fast host (273 s)
-- about **\$0.016** on a slow one (433 s)
-
-The money is small. **The waiting is the real cost.** A shard that takes 7 minutes instead of 4.5 holds up the whole PR.
-
-Cloudflare doesn't say which hardware Containers run on, and every container reports just "AMD EPYC". But the three clocks are exactly the base clocks of Cloudflare's last three server generations [2][3][5]:
-
-| My tier | Cloudflare generation | CPU | Base clock |
-|---|---|---|---|
-| ~2.55 GHz | Gen 12 | EPYC 9684X (Genoa-X) | 2.55 GHz |
-| ~2.25 GHz | Gen 13 | EPYC 9965 (Turin) | 2.25 GHz |
-| ~2.0 GHz | Gen 11 | EPYC 7713 (Milan) | 2.0 GHz |
-
-A VM's `/proc/cpuinfo` usually shows the nominal clock, not the live one, so a match like this is what I'd expect to see. I can't prove it from inside a container, so treat it as a very likely match rather than a fact.
-
-It also explains the order. Gen 13 is the newest, but it isn't the fastest here: Cloudflare traded cache for cores on it [3], going from 1,152 MB of L3 on the 9684X to 384 MB on the 9965, and a single-threaded test build loves cache. The Gen 11 Milan servers date from 2021 and are simply the oldest. Which one you land on is luck.
-
-## Two hook gotchas
-
-:::warning
-The runner executes `.sh` hooks as `bash -e -o pipefail`, and **a hook that exits non-zero fails the job**. Your logging hook can break CI.
-:::
-
-Before I fixed it, a container with no `/sys/fs/cgroup/cpu.max` made the start hook exit 1, and that failed the job. Both hooks now start with `set +e +o pipefail`, only do arithmetic on values that match `^[0-9]+$`, and end with `exit 0`. A logging hook has no business failing anything.
-
-The second one is about deploys. The hooks are written out by the entrypoint script rather than copied into the image as separate files. That's because the image tag is a hash of only the Dockerfile and `entrypoint.sh`. A separate hook file wouldn't change the tag, so a deploy would happily keep running the old image with the old hook.
-
 # Takeaways
 
 - **Model runners as a pool**, not as one runner per job. A runner takes whatever matching job is first in line, so gate on supply versus demand.
 - **Delete what you mint.** JIT registrations exist before containers do, and nothing cleans them up for you.
-- **Log the hardware in CI.** "Sometimes slower" was three CPU tiers I'd never have spotted otherwise.
 - **Measure before you tune retries.** Jitter was the textbook fix for the textbook symptom. It spread the retries out and left the waits exactly where they were, because the bottleneck was somewhere else.
 - **Find out which limit you're hitting.** "No container instance" is the same error whether you've hit `max_instances`, Cloudflare is short on machines, or the warm pool is empty. The application's `instances` and `health` fields in the Containers API tell you more than the error does.
 
 The queue went from "go make a coffee" to "barely noticeable" for most runs, and I now know the last two minutes are a warm pool of 5, not my Worker. I'll take that.
 
+While I was digging through the logs, I also found that the same job can run up to 1.6× slower depending on which CPU the container lands on. That's its own post: [Same Container, Same Price, Three Different CPUs](https://ddulic.dev/posts/cloudflare-containers-cpu-lottery).
+
 Thanks for taking the time to read, and stay safe!
 
-- [1] [Cloudflare Containers pricing](https://developers.cloudflare.com/containers/pricing/)
-- [2] [Cloudflare's 12th Generation servers — 145% more performant and 63% more efficient](https://blog.cloudflare.com/gen-12-servers)
-- [3] [Launching Cloudflare's Gen 13 servers: trading cache for cores for 2x edge compute performance](https://blog.cloudflare.com/gen13-launch/)
-- [4] [Containers architecture](https://developers.cloudflare.com/containers/platform-details/architecture/)
-- [5] [Epyc processor tables, Wikipedia](https://en.wikipedia.org/wiki/Epyc)
+- [1] [Containers architecture](https://developers.cloudflare.com/containers/platform-details/architecture/)
