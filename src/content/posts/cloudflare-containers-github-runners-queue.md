@@ -184,8 +184,6 @@ So I'm keeping the jitter. It's the right thing to do and it's free. It just isn
 
 The queue went from "go make a coffee" to "barely noticeable" for most runs, and I now know the last two minutes are a warm pool of 5, not my Worker. I'll take that.
 
-While I was digging through the logs, I also found that the same job can run up to 1.6× slower depending on which CPU the container lands on. That's its own post: [Same Container, Same Price, Three Different CPUs](https://ddulic.dev/posts/cloudflare-containers-cpu-lottery).
-
 Thanks for taking the time to read, and stay safe!
 
 - [1] [Containers architecture](https://developers.cloudflare.com/containers/platform-details/architecture/)
