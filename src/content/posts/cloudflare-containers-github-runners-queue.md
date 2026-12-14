@@ -214,7 +214,17 @@ For my standard-2 containers (1 vCPU, 6 GiB, 12 GB disk), the shard above costs:
 
 The money is small. **The waiting is the real cost.** A shard that takes 7 minutes instead of 4.5 holds up the whole PR.
 
-Cloudflare doesn't document this for Containers, as far as I can find. Their hardware blog does show a fleet with more than one generation in it, though: one benchmark found a newer server sustained an average of 31% higher CPU frequency than the previous generation [2], and another measures Gen 12 EPYC servers against the Gen 11 ones still in production [3]. Which tier you land on is luck.
+Cloudflare doesn't say which hardware Containers run on, and every container reports just "AMD EPYC". But the three clocks are exactly the base clocks of Cloudflare's last three server generations [2][3][5]:
+
+| My tier | Cloudflare generation | CPU | Base clock |
+|---|---|---|---|
+| ~2.55 GHz | Gen 12 | EPYC 9684X (Genoa-X) | 2.55 GHz |
+| ~2.25 GHz | Gen 13 | EPYC 9965 (Turin) | 2.25 GHz |
+| ~2.0 GHz | Gen 11 | EPYC 7713 (Milan) | 2.0 GHz |
+
+A VM's `/proc/cpuinfo` usually shows the nominal clock, not the live one, so a match like this is what I'd expect to see. I can't prove it from inside a container, so treat it as a very likely match rather than a fact.
+
+It also explains the order. Gen 13 is the newest, but it isn't the fastest here: Cloudflare traded cache for cores on it [3], going from 1,152 MB of L3 on the 9684X to 384 MB on the 9965, and a single-threaded test build loves cache. The Gen 11 Milan servers date from 2021 and are simply the oldest. Which one you land on is luck.
 
 ## Two hook gotchas
 
@@ -239,6 +249,7 @@ The queue went from "go make a coffee" to "barely noticeable" for most runs, and
 Thanks for taking the time to read, and stay safe!
 
 - [1] [Cloudflare Containers pricing](https://developers.cloudflare.com/containers/pricing/)
-- [2] [Getting to the Core: Benchmarking Cloudflare's Latest Server Hardware](https://blog.cloudflare.com/getting-to-the-core/)
-- [3] [Analysis of the EPYC 145% performance gain in Cloudflare Gen 12 servers](https://blog.cloudflare.com/analysis-of-the-epyc-145-performance-gain-in-cloudflare-gen-12-servers)
+- [2] [Cloudflare's 12th Generation servers — 145% more performant and 63% more efficient](https://blog.cloudflare.com/gen-12-servers)
+- [3] [Launching Cloudflare's Gen 13 servers: trading cache for cores for 2x edge compute performance](https://blog.cloudflare.com/gen13-launch/)
 - [4] [Containers architecture](https://developers.cloudflare.com/containers/platform-details/architecture/)
+- [5] [Epyc processor tables, Wikipedia](https://en.wikipedia.org/wiki/Epyc)
