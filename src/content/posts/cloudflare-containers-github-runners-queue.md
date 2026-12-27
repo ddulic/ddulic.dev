@@ -1,7 +1,7 @@
 ---
 title: "Why My CI Jobs Sat Queued for 15 Minutes on Cloudflare Containers"
 published: 2026-12-27
-description: "How I cut GitHub Actions queue waits on Cloudflare Containers from up to 32 minutes to a few, and why quiet hours are now the slow ones."
+description: "How I cut GitHub Actions queue waits on Cloudflare Containers from up to 32 minutes to seconds: two bugs of mine, and a scheduling policy I never set."
 tags: [Cloudflare, CI/CD, DevOps]
 category: CI/CD
 draft: false
@@ -9,14 +9,15 @@ draft: false
 
 I run self-hosted GitHub Actions runners on Cloudflare Containers. For a while, some CI jobs would sit at "Queued" for 8 to 18 minutes before anything happened, while the same runs on other runners started in seconds. Most jobs started fine. The stuck ones were the problem, and nothing was failing. They just… waited.
 
-Most of that wait turned out to be my fault, which is the good news, because my fault is fixable. The last bit isn't in my code, and it took me two wrong guesses (my sweep, then my retries) to find out whose it is.
+Most of that wait turned out to be my fault, which is the good news, because my fault is fixable. The last bit wasn't in my code. It took me two wrong guesses (my sweep, then my retries) to find out it was a Cloudflare setting I'd never touched.
 
 # TL;DR
 
 :::note
 - Two bugs were mine: a boot gate (the check that decides whether to start a container) that asked the wrong question, and runner names that collided.
 - Fixing them **cut the tail, not the median**. The typical job always started in about 18 s. The slowest 10% of jobs (the p90) went from waiting nearly 9 minutes to about 2 right after the fixes, and under a minute now. The worst went from 32 minutes to about 5.
-- What's left most likely comes from **Cloudflare's warm pool**, the container instances it keeps ready for my app. It sits at about 5 while I'm quiet and grows when demand shows up, a minute or two late. So the slow jobs now are the ones that land after a quiet spell: about 2 minutes, against about 20 s when CI is busy. Jittered retries didn't move it.
+- The leftover wait came from **Cloudflare's `default` scheduling policy**. It keeps a small warm pool of about 5 container instances ready and grows it a minute or two after demand shows up, so big runs that landed after a quiet spell waited about 2 minutes. Jittered retries didn't move it.
+- Switching to the **`durable_object` policy**, where each Durable Object starts its own container, took cold starts from a median of 86 s to 0.6 s in a controlled test.
 :::
 
 <!-- fig:queue -->
@@ -32,7 +33,7 @@ The whole thing lives in one Worker (I'll call it my runner Worker):
 3. A cron runs every minute (`"* * * * *"`) as a backstop.
 4. Runners are ephemeral: each one takes a single job and exits when it's done.
 
-The relevant bits of `wrangler.jsonc`: the queue consumer runs with `"max_concurrency": 1`, `"max_batch_size": 10` and `"max_retries": 10`, and the containers were `"instance_type": "standard-2"` (1 vCPU, 6 GiB, 12 GB disk) for everything in this post. I've since moved to a custom 2 vCPU size, which is a story for another post.
+The relevant bits of `wrangler.jsonc`, as they were for most of this post: the queue consumer ran with `"max_concurrency": 1`, `"max_batch_size": 10` and `"max_retries": 10`, and the containers were `"instance_type": "standard-2"` (1 vCPU, 6 GiB, 12 GB disk) for everything in this post. I've since moved to a custom 2 vCPU size, which is a story for another post, and to a different scheduling policy, which is the end of this one.
 
 On paper, one webhook, one runner, one job. That last assumption is where it went wrong.
 
@@ -132,9 +133,9 @@ That's not my sweep. **Cloudflare refused the placement**, again and again, and 
 
 ## Whose limit, though?
 
-That error is less specific than it looks. The `@cloudflare/containers` library's own message for it says it's "likely because you have reached your max concurrent instance count", which for me is `"max_instances": 50`. A big run is 12–13 jobs plus whatever else happens to be running, nowhere near 50. "Cloudflare is out of machines" didn't fit either: the misses came in the same shape every time.
+That error is less specific than it looks. The `@cloudflare/containers` library's own message for it says it's "likely because you have reached your max concurrent instance count", which for me was `"max_instances": 50`. A big run is 12–13 jobs plus whatever else happens to be running, nowhere near 50. "Cloudflare is out of machines" didn't fit either: the misses came in the same shape every time.
 
-The Containers API had a better answer. My container application reports this:
+The Containers API had a better answer. My container application reported this:
 
 ```text
 max_instances: 50
@@ -144,9 +145,9 @@ health.instances: active 1, healthy 4
 
 The API describes `instances` as the "number of deployments to create", and it isn't fixed. I caught it at 20 one morning and back at 5 ten minutes later, and at 26 on a busy day, with no deploy or config change from me in between. So as far as I can tell, about 5 is a floor. Cloudflare keeps that many prepared while I'm quiet and grows the pool once demand shows up, a minute or two later. A big run takes the prepared ones in its first 20 seconds, and the rest wait for the pool to catch up.
 
-I'm calling this the likely explanation, not a proven one. Cloudflare's docs only say it "prepares capacity for new instances" [1], not how many, and I haven't found a documented way to ask for more.
+At this point it was a likely explanation, not a proven one. Cloudflare's docs only say it "prepares capacity for new instances" [1], not how many, and I couldn't find a documented way to ask for more.
 
-One more clue: I never set `scheduling_policy`, so my app runs on the `default` policy. Cloudflare's docs describe that as the Containers scheduler maintaining "the requested number of instances" [2], which sounds a lot like the pool I'm seeing. `default` is also deprecated now, in favour of `durable_object`, where each Durable Object starts its own instance [3]. I haven't tried it yet.
+One more clue: I never set `scheduling_policy`, so my app ran on the `default` policy. Cloudflare's docs describe that as the Containers scheduler maintaining "the requested number of instances" [2], which sounded a lot like the pool I was seeing. `default` is also deprecated now, in favour of `durable_object`, where each Durable Object starts its own instance [3]. I'll come back to that.
 
 ## Quiet is slow
 
@@ -156,7 +157,7 @@ That has a fun consequence: the slowest big runs are the ones that land when not
 <figure class="rq-fig"><svg viewBox="0 0 520 236" role="img" aria-label="Median wait of the late jobs in big runs, by how many container jobs started in the previous 10 minutes. Under 10 jobs: 121 s on Dec 21 to 25, 98 s on Dec 25 to 27. 10 to 24 jobs: 66 s and 22 s. 25 or more: 24 s and 20 s."><rect x="150" y="10" width="22" height="10" rx="3" class="a" opacity=".45"/><text x="178" y="20" class="s" text-anchor="start">Dec 21–25</text><rect x="270" y="10" width="22" height="10" rx="3" class="a"/><text x="298" y="20" class="s" text-anchor="start">Dec 25–27</text><line x1="150" y1="40" x2="150" y2="208" class="g"/><text x="150" y="226" class="s" text-anchor="start">0 s</text><line x1="221" y1="40" x2="221" y2="208" class="g"/><text x="221" y="226" class="s" text-anchor="middle">30 s</text><line x1="292" y1="40" x2="292" y2="208" class="g"/><text x="292" y="226" class="s" text-anchor="middle">60 s</text><line x1="363" y1="40" x2="363" y2="208" class="g"/><text x="363" y="226" class="s" text-anchor="middle">90 s</text><line x1="434" y1="40" x2="434" y2="208" class="g"/><text x="434" y="226" class="s" text-anchor="middle">120 s</text><line x1="505" y1="40" x2="505" y2="208" class="g"/><text x="505" y="226" class="s" text-anchor="end">150 s</text><line x1="150" y1="208" x2="505" y2="208" class="ax"/><text x="0" y="58" class="t" text-anchor="start">Quiet</text><text x="0" y="75" class="s" text-anchor="start">under 10 jobs</text><rect x="150" y="48" width="286.4" height="11" rx="3" class="a" opacity=".45"/><text x="442.4" y="58" class="s" text-anchor="start">121 s</text><rect x="150" y="63" width="231.9" height="11" rx="3" class="a"/><text x="387.9" y="73" class="s" text-anchor="start">98 s</text><text x="0" y="114" class="t" text-anchor="start">Moderate</text><text x="0" y="131" class="s" text-anchor="start">10–24 jobs</text><rect x="150" y="104" width="156.2" height="11" rx="3" class="a" opacity=".45"/><text x="312.2" y="114" class="s" text-anchor="start">66 s</text><rect x="150" y="119" width="52.1" height="11" rx="3" class="a"/><text x="208.1" y="129" class="s" text-anchor="start">22 s</text><text x="0" y="170" class="t" text-anchor="start">Busy</text><text x="0" y="187" class="s" text-anchor="start">25 or more</text><rect x="150" y="160" width="56.8" height="11" rx="3" class="a" opacity=".45"/><text x="212.8" y="170" class="s" text-anchor="start">24 s</text><rect x="150" y="175" width="47.3" height="11" rx="3" class="a"/><text x="203.3" y="185" class="s" text-anchor="start">20 s</text></svg><figcaption>Median wait of the late jobs in big runs, by how many container jobs started in the 10 minutes before. Each bar is 114 to 240 jobs.</figcaption></figure>
 <!-- /fig:quiet -->
 
-On a busy afternoon the pool is already big and a 12-job run barely queues. The first push after a quiet hour pays the full scale-up.
+On a busy afternoon the pool was already big and a 12-job run barely queued. The first push after a quiet hour paid the full scale-up.
 
 # Jitter: right idea, no win
 
@@ -166,11 +167,11 @@ So I added jitter: each retry delay is now the base delay (15, 30, 60, 120, 240,
 
 And it works, in the logs: 241 retries, spread out from 8 to 45 seconds instead of bunched up.
 
-The wait times didn't care. After jitter, over 587 jobs: median 18 s, p90 125 s, max 212 s. Basically the same. Big runs (12–13 jobs) still show about 6 jobs starting within 20 seconds and the rest at 100–145 s.
+The wait times didn't care. After jitter, over 587 jobs: median 18 s, p90 125 s, max 212 s. Basically the same. Big runs (12–13 jobs) still showed about 6 jobs starting within 20 seconds and the rest at 100–145 s.
 
 Two reasons, as far as I can tell:
 
-1. **The pool grows in chunks**, roughly 5 or 6 at a time from what I see. Spreading my requests out doesn't help if there's nothing to place them on until the next chunk is ready.
+1. **The pool grew in chunks**, roughly 5 or 6 at a time from what I saw. Spreading my requests out doesn't help if there's nothing to place them on until the next chunk is ready.
 2. **My consumer runs one batch at a time** (`max_concurrency: 1`), and it has to: the pool gate compares queued jobs with idle and booting runners, and two batches running at once would both see the same shortage and boot twice. Retries that come due *during* a batch all get delivered together in the next one. The jitter is real, and then the batching squashes it back down.
 
 My favourite example: 7 boots landed in the same second, 10\:36\:37, even though their delays were nicely spread out. That's the batching.
@@ -179,9 +180,31 @@ My favourite example: 7 boots landed in the same second, 10\:36\:37, even though
 <figure class="rq-fig"><svg viewBox="0 0 520 200" role="img" aria-label="Schematic: seven retries come due at different times while the consumer is busy with one batch. All seven are delivered together when the next batch starts."><text x="0" y="40" class="t" text-anchor="start">Retry due</text><text x="0" y="57" class="s" text-anchor="start">(jittered)</text><text x="0" y="108" class="t" text-anchor="start">Consumer</text><text x="0" y="125" class="s" text-anchor="start">batch running</text><text x="0" y="176" class="t" text-anchor="start">Delivered</text><line x1="140" y1="36" x2="505" y2="36" class="g"/><line x1="140" y1="172" x2="505" y2="172" class="g"/><rect x="140" y="104" width="324" height="12" rx="4" fill="currentColor" fill-opacity=".18"/><text x="305" y="98" class="s" text-anchor="middle">one batch at a time (max_concurrency: 1)</text><path d="M150,42 C150,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="150" cy="36" r="5" class="a"/><path d="M190,42 C190,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="190" cy="36" r="5" class="a"/><path d="M235,42 C235,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="235" cy="36" r="5" class="a"/><path d="M268,42 C268,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="268" cy="36" r="5" class="a"/><path d="M310,42 C310,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="310" cy="36" r="5" class="a"/><path d="M352,42 C352,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="352" cy="36" r="5" class="a"/><path d="M395,42 C395,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="395" cy="36" r="5" class="a"/><rect x="462" y="158" width="16" height="28" rx="4" class="a"/><text x="456" y="192" class="s" text-anchor="end">all 7 in the next batch</text><text x="505" y="20" class="s" text-anchor="end">time →</text></svg><figcaption>Schematic, not to scale: retries spread out, then land together in the next batch.</figcaption></figure>
 <!-- /fig:batching -->
 
-On the upside, the retries cost no container time: a failed placement never starts a container, so there's nothing to bill. And about a third of big runs started entirely within 25 seconds — those are the runs that happened to arrive while the pool was already big.
+On the upside, the retries cost no container time: a failed placement never starts a container, so there's nothing to bill. And about a third of big runs started entirely within 25 seconds — those were the runs that happened to arrive while the pool was already big.
 
 So I'm keeping the jitter. It's the right thing to do and it's free. It just isn't the fix, because the thing it fixes isn't the bottleneck.
+
+# The fix was a scheduling policy
+
+So I went back to that clue. The `default` policy keeps a pool. `durable_object` doesn't: each Durable Object starts its own container when asked. Switching isn't a flag, though. The policy is fixed when an application is created, so it meant a new container application, a new Durable Object class, and a cap of my own, because `durable_object` has no `max_instances`. My cap of 50 now lives in a separate Durable Object that hands out slots.
+
+Before switching, I tested both side by side. A test Worker started 13 containers at once on each policy, waited, and did it again. Warm, with rounds about 4.5 minutes apart, both were fast: a median start of 0.8 s on `default` and 0.6 s on `durable_object`. Then I let them sit for 21 quiet minutes before each round:
+
+| After 21 quiet minutes, 39 starts each | `default` | `durable_object` |
+|---|---|---|
+| Median start | 86 s | 0.6 s |
+| Slowest | 109 s | 1.3 s |
+| Starts over 10 s | 24 | 0 |
+
+On `default`, every cold round looked the same: 5 starts in about a second, and 8 waiting a minute and a half. That's the floor of 5 from earlier, reproduced on demand. On `durable_object`, the quiet made no difference.
+
+One cost: the first starts on a brand-new application took 14–19 s, and the first real jobs after the switch waited 37–45 s. That looks like the image being loaded for the first time, and it was gone after the first burst.
+
+:::warning
+Production numbers pending: big runs after quiet spells since the switch on 2026-12-27.
+:::
+
+I also made the dispatch a little faster on the same day. The queue now waits at most a second to fill a batch (`"max_batch_timeout": 1`), and the fresh jobs in one batch are registered and started in parallel. Pool checks still run one at a time.
 
 # Takeaways
 
@@ -189,8 +212,9 @@ So I'm keeping the jitter. It's the right thing to do and it's free. It just isn
 - **Delete what you mint.** JIT registrations exist before containers do, and nothing cleans them up for you.
 - **Measure before you tune retries.** Jitter was the textbook fix for the textbook symptom. It spread the retries out and left the waits exactly where they were, because the bottleneck was somewhere else.
 - **Find out which limit you're hitting.** "No container instance" is the same error whether you've hit `max_instances`, Cloudflare is short on machines, or the warm pool is empty. The application's `instances` and `health` fields in the Containers API tell you more than the error does.
+- **Check your scheduling policy, and test cold.** On `default`, Cloudflare holds a small pool for you and grows it late. Warm, the two policies looked identical. The difference only showed after 20 quiet minutes.
 
-The queue went from "go make a coffee" to "barely noticeable" for most runs, and I'm fairly sure the 2-minute waits that are left are Cloudflare's pool catching up after a quiet spell, not my Worker. I'll take that.
+The queue went from "go make a coffee" to "barely noticeable", and the last two minutes turned out not to be something I had to live with. It was a setting I'd never touched. I'll take that.
 
 Thanks for taking the time to read, and stay safe!
 
