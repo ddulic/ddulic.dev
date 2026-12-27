@@ -1,26 +1,26 @@
 ---
 title: "Why My CI Jobs Sat Queued for 15 Minutes on Cloudflare Containers"
-published: 2026-12-13
-description: "How I cut the worst GitHub Actions queue waits on Cloudflare Containers from 30+ minutes to about 2, and why quiet hours are now the slow ones."
+published: 2026-12-27
+description: "How I cut GitHub Actions queue waits on Cloudflare Containers from up to 32 minutes to a few, and why quiet hours are now the slow ones."
 tags: [Cloudflare, CI/CD, DevOps]
 category: CI/CD
 draft: false
 ---
 
-I run self-hosted GitHub Actions runners on Cloudflare Containers. For a while, CI jobs would sit at "Queued" for 8 to 18 minutes before anything happened, while the same runs on other runners started in seconds. Nothing was failing. The jobs just… waited.
+I run self-hosted GitHub Actions runners on Cloudflare Containers. For a while, some CI jobs would sit at "Queued" for 8 to 18 minutes before anything happened, while the same runs on other runners started in seconds. Most jobs started fine. The stuck ones were the problem, and nothing was failing. They just… waited.
 
-Most of that wait turned out to be my fault, which is the good news, because my fault is fixable. The last bit isn't in my code, and it took me two wrong guesses to find out whose it is.
+Most of that wait turned out to be my fault, which is the good news, because my fault is fixable. The last bit isn't in my code, and it took me two wrong guesses (my sweep, then my retries) to find out whose it is.
 
 # TL;DR
 
 :::note
-- Two bugs were mine: a boot gate that asked the wrong question, and runner names that collided.
-- Fixing them **cut the tail, not the median**. The typical job always started in about 18 s. The slowest 10% went from waiting 9 minutes or more to about 2, and the worst from 32 minutes to about 5.
-- What's left most likely comes from **Cloudflare's warm pool**. It sits at about 5 instances while I'm quiet and grows when demand shows up, a minute or two late. So the slowest jobs are the ones that land on a quiet system. Jittered retries didn't move it.
+- Two bugs were mine: a boot gate (the check that decides whether to start a container) that asked the wrong question, and runner names that collided.
+- Fixing them **cut the tail, not the median**. The typical job always started in about 18 s. The slowest 10% of jobs (the p90) went from waiting nearly 9 minutes to about 2 right after the fixes, and under a minute now. The worst went from 32 minutes to about 5.
+- What's left most likely comes from **Cloudflare's warm pool**, the container instances it keeps ready for my app. It sits at about 5 while I'm quiet and grows when demand shows up, a minute or two late. So the slow jobs now are the ones that land after a quiet spell: about 2 minutes, against about 20 s when CI is busy. Jittered retries didn't move it.
 :::
 
 <!-- fig:queue -->
-<figure class="rq-fig"><svg viewBox="0 0 520 256" role="img" aria-label="Queue wait before: 8 to 18 minutes. After the gate and name fixes: median 14 s, p90 135 s, max 191 s over 132 jobs. After jitter: median 18 s, p90 125 s, max 212 s over 587 jobs."><line x1="150" y1="40" x2="150" y2="226" class="g"/><text x="150" y="246" class="s" text-anchor="start">0 min</text><line x1="209.2" y1="40" x2="209.2" y2="226" class="g"/><line x1="268.3" y1="40" x2="268.3" y2="226" class="g"/><text x="268.3" y="246" class="s" text-anchor="middle">6 min</text><line x1="327.5" y1="40" x2="327.5" y2="226" class="g"/><line x1="386.7" y1="40" x2="386.7" y2="226" class="g"/><text x="386.7" y="246" class="s" text-anchor="middle">12 min</text><line x1="445.8" y1="40" x2="445.8" y2="226" class="g"/><line x1="505" y1="40" x2="505" y2="226" class="g"/><text x="505" y="246" class="s" text-anchor="end">18 min</text><line x1="150" y1="226" x2="505" y2="226" class="ax"/><circle cx="150" cy="16" r="5" class="a"/><text x="160" y="20" class="s" text-anchor="start">median</text><rect x="220" y="12" width="22" height="8" rx="4" class="a"/><text x="248" y="20" class="s" text-anchor="start">up to p90</text><rect x="330" y="12" width="22" height="8" rx="4" class="a" opacity=".4"/><text x="358" y="20" class="s" text-anchor="start">up to max</text><text x="0" y="72" class="t" text-anchor="start">Before</text><text x="0" y="89" class="s" text-anchor="start">the fixes</text><rect x="307.8" y="62" width="197.2" height="14" rx="4" class="b"/><text x="307.8" y="98" class="s" text-anchor="start">queued 8–18 min</text><text x="0" y="142" class="t" text-anchor="start">After gate +</text><text x="0" y="159" class="s" text-anchor="start">name fixes · 132 jobs</text><rect x="150" y="134" width="62.8" height="8" rx="4" class="a" opacity=".4"/><rect x="150" y="134" width="44.4" height="8" rx="4" class="a"/><circle cx="154.6" cy="138" r="5" class="a" stroke="var(--card-bg, #fff)" stroke-width="2"/><text x="220.8" y="143" class="s" text-anchor="start">median 14 s · p90 135 s · max 191 s</text><text x="0" y="198" class="t" text-anchor="start">After jitter</text><text x="0" y="215" class="s" text-anchor="start">587 jobs</text><rect x="150" y="190" width="69.7" height="8" rx="4" class="a" opacity=".4"/><rect x="150" y="190" width="41.1" height="8" rx="4" class="a"/><circle cx="155.9" cy="194" r="5" class="a" stroke="var(--card-bg, #fff)" stroke-width="2"/><text x="227.7" y="199" class="s" text-anchor="start">median 18 s · p90 125 s · max 212 s</text></svg><figcaption>Queue wait per job: minutes of waiting before, seconds after.</figcaption></figure>
+<figure class="rq-fig"><svg viewBox="0 0 520 256" role="img" aria-label="Queue wait for stuck jobs before the fixes: 8 to 18 minutes. After the gate and name fixes: median 14 s, p90 135 s, max 191 s over 132 jobs. After jitter: median 18 s, p90 125 s, max 212 s over 587 jobs."><line x1="150" y1="40" x2="150" y2="226" class="g"/><text x="150" y="246" class="s" text-anchor="start">0 min</text><line x1="209.2" y1="40" x2="209.2" y2="226" class="g"/><line x1="268.3" y1="40" x2="268.3" y2="226" class="g"/><text x="268.3" y="246" class="s" text-anchor="middle">6 min</text><line x1="327.5" y1="40" x2="327.5" y2="226" class="g"/><line x1="386.7" y1="40" x2="386.7" y2="226" class="g"/><text x="386.7" y="246" class="s" text-anchor="middle">12 min</text><line x1="445.8" y1="40" x2="445.8" y2="226" class="g"/><line x1="505" y1="40" x2="505" y2="226" class="g"/><text x="505" y="246" class="s" text-anchor="end">18 min</text><line x1="150" y1="226" x2="505" y2="226" class="ax"/><circle cx="150" cy="16" r="5" class="a"/><text x="160" y="20" class="s" text-anchor="start">median</text><rect x="220" y="12" width="22" height="8" rx="4" class="a"/><text x="248" y="20" class="s" text-anchor="start">up to p90</text><rect x="330" y="12" width="22" height="8" rx="4" class="a" opacity=".4"/><text x="358" y="20" class="s" text-anchor="start">up to max</text><text x="0" y="72" class="t" text-anchor="start">Before</text><text x="0" y="89" class="s" text-anchor="start">the fixes</text><rect x="307.8" y="62" width="197.2" height="14" rx="4" class="b"/><text x="307.8" y="98" class="s" text-anchor="start">queued 8–18 min</text><text x="0" y="142" class="t" text-anchor="start">After gate +</text><text x="0" y="159" class="s" text-anchor="start">name fixes · 132 jobs</text><rect x="150" y="134" width="62.8" height="8" rx="4" class="a" opacity=".4"/><rect x="150" y="134" width="44.4" height="8" rx="4" class="a"/><circle cx="154.6" cy="138" r="5" class="a" stroke="var(--card-bg, #fff)" stroke-width="2"/><text x="220.8" y="143" class="s" text-anchor="start">median 14 s · p90 135 s · max 191 s</text><text x="0" y="198" class="t" text-anchor="start">After jitter</text><text x="0" y="215" class="s" text-anchor="start">587 jobs</text><rect x="150" y="190" width="69.7" height="8" rx="4" class="a" opacity=".4"/><rect x="150" y="190" width="41.1" height="8" rx="4" class="a"/><circle cx="155.9" cy="194" r="5" class="a" stroke="var(--card-bg, #fff)" stroke-width="2"/><text x="227.7" y="199" class="s" text-anchor="start">median 18 s · p90 125 s · max 212 s</text></svg><figcaption>Queue wait per job. "Before" is how long the stuck jobs waited; the typical job already started in about 20 s.</figcaption></figure>
 <!-- /fig:queue -->
 
 # The setup
@@ -28,7 +28,7 @@ Most of that wait turned out to be my fault, which is the good news, because my 
 The whole thing lives in one Worker (I'll call it my runner Worker):
 
 1. GitHub sends the `workflow_job` webhook to the Worker, which drops it on a queue.
-2. A queue consumer mints a JIT runner config, then starts a container through a Durable Object.
+2. A queue consumer mints a JIT runner config (GitHub's just-in-time registration for a single-use runner), then starts a container through a Durable Object (DO), the small stateful Worker that owns each container.
 3. A cron runs every minute (`"* * * * *"`) as a backstop.
 4. Runners are ephemeral: each one takes a single job and exits when it's done.
 
@@ -38,7 +38,7 @@ On paper, one webhook, one runner, one job. That last assumption is where it wen
 
 # Bug 1: runners are fungible
 
-Here's the thing I had wrong in my head. **A runner takes the first queued job with its label, not the job it was minted for.** You mint a runner "for" job A, but if job B with the same label is queued, the runner may well pick up B instead. GitHub doesn't care about your intentions.
+Here's the thing I had wrong in my head. **A runner takes any queued job with its label, not the job it was minted for.** You mint a runner "for" job A, but if job B with the same label is queued, the runner may well pick up B instead. GitHub doesn't care about your intentions.
 
 My old boot gate re-checked "is MY job still queued?" before booting a container. If another runner had already grabbed that job, the gate decided the boot wasn't needed and skipped it. Meanwhile, the sibling job that the *other* runner was meant for now had nobody coming for it, and it sat there until a slow sweep eventually noticed.
 
@@ -100,13 +100,15 @@ The first reaper run deleted **140 dead registrations** (71 + 60 + 5 + 2 + 2 acr
 
 On the first day after the gate and name fixes: 132 jobs, **median wait 14 s**, p90 135 s, max 191 s. A runner comes online 4 to 23 s after it's minted.
 
-Over a longer stretch, the fixes cut the tail, not the median:
+Wait, here and everywhere below, is the time from GitHub creating a job to the job starting, as GitHub reports it, for jobs on my containers. Over a longer stretch, the fixes cut the tail, not the median:
 
 | | Jobs | Median | p90 | Max |
 |---|---|---|---|---|
 | Before the fixes (Dec 5–11) | 1,188 | 19 s | 528 s | 1,908 s |
 | Right after (Dec 13–14) | 1,162 | 18 s | 125 s | 318 s |
 | Two weeks later (Dec 25–27) | 2,935 | 17 s | 45 s | 194 s |
+
+More load can keep the pool warm, so is the drop just load? Not right after the fixes. Take the big runs, the ones that start 10 or more jobs at once, that had the system nearly to themselves (fewer than 5 other jobs queued within 5 minutes either side). Their p90 was 556 s before the fixes and 112–123 s after.
 
 The last row also has more load, bigger runners and a dispatch fix in it, so I'm not crediting it to any one thing.
 
@@ -126,7 +128,7 @@ Here's a 12-job run. All 12 jobs were queued at 17:41:40. Four containers were p
 <figure class="rq-fig"><svg viewBox="0 0 520 214" role="img" aria-label="Timeline: a 12-job run queued all its jobs at 17:41:40, placed 4 within 25 seconds, then the rest in two waves at 17:43:07 and 17:44:04. A second run from another repo queued at 17:42:15 and nothing was placed until 17:43:34."><line x1="130" y1="20" x2="130" y2="186" class="g"/><line x1="192.5" y1="20" x2="192.5" y2="186" class="g"/><line x1="255" y1="20" x2="255" y2="186" class="g"/><line x1="317.5" y1="20" x2="317.5" y2="186" class="g"/><line x1="380" y1="20" x2="380" y2="186" class="g"/><line x1="442.5" y1="20" x2="442.5" y2="186" class="g"/><line x1="505" y1="20" x2="505" y2="186" class="g"/><text x="192.5" y="206" class="s" text-anchor="middle">17:42</text><text x="317.5" y="206" class="s" text-anchor="middle">17:43</text><text x="442.5" y="206" class="s" text-anchor="middle">17:44</text><line x1="130" y1="186" x2="505" y2="186" class="ax"/><text x="0" y="74" class="t" text-anchor="start">Big run</text><text x="0" y="91" class="s" text-anchor="start">12 jobs</text><line x1="150.8" y1="70" x2="450.8" y2="70" class="n" stroke-dasharray="3 4"/><rect x="150.8" y="63" width="52.1" height="14" rx="4" class="a"/><text x="150.8" y="54" class="s" text-anchor="start">all queued 17:41:40</text><text x="150.8" y="95" class="s" text-anchor="start">4 placed ≤ 25 s</text><rect x="329.1" y="59" width="6" height="22" rx="3" class="a"/><text x="332.1" y="95" class="s" text-anchor="middle">17:43:07</text><rect x="447.8" y="59" width="6" height="22" rx="3" class="a"/><text x="450.8" y="95" class="s" text-anchor="middle">17:44:04</text><text x="0" y="149" class="t" text-anchor="start">Second run</text><text x="0" y="166" class="s" text-anchor="start">other repo</text><line x1="223.8" y1="145" x2="388.3" y2="145" class="n" stroke-dasharray="3 4"/><circle cx="223.8" cy="145" r="5" fill="none" class="lb" stroke-width="2"/><text x="223.8" y="170" class="s" text-anchor="middle">queued 17:42:15</text><rect x="385.3" y="134" width="6" height="22" rx="3" class="a"/><text x="388.3" y="170" class="s" text-anchor="middle">first placed 17:43:34</text><text x="306" y="131" class="s" text-anchor="middle">nothing placed</text></svg><figcaption>Two real runs from the Worker logs. Blue marks are container placements; dashed lines are jobs waiting for capacity.</figcaption></figure>
 <!-- /fig:timeline -->
 
-That's not my sweep. **That's Cloudflare having no instance ready for me**, and my retries landing in two synchronized waves when one was.
+That's not my sweep. **Cloudflare refused the placement**, again and again, and when capacity did appear, my retries all arrived together, in two waves. Why it refused is the next question.
 
 ## Whose limit, though?
 
@@ -144,15 +146,17 @@ The API describes `instances` as the "number of deployments to create", and it i
 
 I'm calling this the likely explanation, not a proven one. Cloudflare's docs only say it "prepares capacity for new instances" [1], not how many, and I haven't found a documented way to ask for more.
 
+One more clue: I never set `scheduling_policy`, so my app runs on the `default` policy. Cloudflare's docs describe that as the Containers scheduler maintaining "the requested number of instances" [2], which sounds a lot like the pool I'm seeing. `default` is also deprecated now, in favour of `durable_object`, where each Durable Object starts its own instance [3]. I haven't tried it yet.
+
 ## Quiet is slow
 
-That has a fun consequence: the slowest big runs are the ones that land when nothing else is happening. Here are the late jobs in big runs, the 7th to 12th to start, split by how many container jobs had started in the 10 minutes before:
+That has a fun consequence: the slowest big runs are the ones that land when nothing else is happening. Here are the late jobs in big runs, the second half to start (7th to 12th), split by how many container jobs had started in the 10 minutes before. Each cell is a median, with the number of jobs behind it:
 
-| Jobs started in the previous 10 min | Late jobs, median wait (Dec 21–25) | Same (Dec 25–27) |
+| Jobs started in the previous 10 min | Dec 21–25 | Dec 25–27 |
 |---|---|---|
-| Fewer than 10 | 121 s | 98 s |
-| 10–24 | 66 s | 22 s |
-| 25 or more | 22–39 s | 20 s |
+| Fewer than 10 | 121 s (240) | 98 s (132) |
+| 10–24 | 66 s (222) | 22 s (174) |
+| 25 or more | 24 s (114) | 20 s (174) |
 
 On a busy afternoon the pool is already big and a 12-job run barely queues. The first push after a quiet hour pays the full scale-up.
 
@@ -160,23 +164,7 @@ On a busy afternoon the pool is already big and a 12-job run barely queues. The 
 
 The waves looked like they had an obvious cause. My retry delay was a pure function of the attempt number, so a burst of failures retried in lockstep and asked for capacity all at once. Textbook thundering herd.
 
-So I added jitter, ×0.5 to ×1.5 on the base delay:
-
-```ts
-export function capacityBackoffBaseSeconds(attempt: number): number {
-  return Math.min(15 * 2 ** Math.max(attempt - 1, 0), 300);
-}
-
-export function capacityBackoffSeconds(
-  attempt: number,
-  random: () => number = Math.random,
-): number {
-  const base = capacityBackoffBaseSeconds(attempt);
-  return Math.max(1, Math.round(base * (0.5 + random())));
-}
-```
-
-The base sequence is 15, 30, 60, 120, 240, then capped at 300 s. With `max_retries: 10` that's a budget of about 33 minutes before a message goes to the dead-letter queue.
+So I added jitter: each retry delay is now the base delay (15, 30, 60, 120, 240, then capped at 300 s) times a random ×0.5 to ×1.5.
 
 And it works, in the logs: 241 retries, spread out from 8 to 45 seconds instead of bunched up.
 
@@ -185,7 +173,7 @@ The wait times didn't care. After jitter, over 587 jobs: median 18 s, p90 125 s,
 Two reasons, as far as I can tell:
 
 1. **The pool grows in chunks**, roughly 5 or 6 at a time from what I see. Spreading my requests out doesn't help if there's nothing to place them on until the next chunk is ready.
-2. **My consumer runs one batch at a time** (`max_concurrency: 1`), and it has to, so the pool gate counts correctly. Retries that come due *during* a batch all get delivered together in the next one. The jitter is real, and then the batching squashes it back down.
+2. **My consumer runs one batch at a time** (`max_concurrency: 1`), and it has to: the pool gate compares queued jobs with idle and booting runners, and two batches running at once would both see the same shortage and boot twice. Retries that come due *during* a batch all get delivered together in the next one. The jitter is real, and then the batching squashes it back down.
 
 My favourite example: 7 boots landed in the same second, 10:36:37, even though their delays were nicely spread out. That's the batching.
 
@@ -193,19 +181,21 @@ My favourite example: 7 boots landed in the same second, 10:36:37, even though t
 <figure class="rq-fig"><svg viewBox="0 0 520 200" role="img" aria-label="Schematic: seven retries come due at different times while the consumer is busy with one batch. All seven are delivered together when the next batch starts."><text x="0" y="40" class="t" text-anchor="start">Retry due</text><text x="0" y="57" class="s" text-anchor="start">(jittered)</text><text x="0" y="108" class="t" text-anchor="start">Consumer</text><text x="0" y="125" class="s" text-anchor="start">batch running</text><text x="0" y="176" class="t" text-anchor="start">Delivered</text><line x1="140" y1="36" x2="505" y2="36" class="g"/><line x1="140" y1="172" x2="505" y2="172" class="g"/><rect x="140" y="104" width="324" height="12" rx="4" fill="currentColor" fill-opacity=".18"/><text x="305" y="98" class="s" text-anchor="middle">one batch at a time (max_concurrency: 1)</text><path d="M150,42 C150,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="150" cy="36" r="5" class="a"/><path d="M190,42 C190,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="190" cy="36" r="5" class="a"/><path d="M235,42 C235,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="235" cy="36" r="5" class="a"/><path d="M268,42 C268,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="268" cy="36" r="5" class="a"/><path d="M310,42 C310,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="310" cy="36" r="5" class="a"/><path d="M352,42 C352,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="352" cy="36" r="5" class="a"/><path d="M395,42 C395,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="395" cy="36" r="5" class="a"/><rect x="462" y="158" width="16" height="28" rx="4" class="a"/><text x="456" y="192" class="s" text-anchor="end">all 7 in the next batch</text><text x="505" y="20" class="s" text-anchor="end">time →</text></svg><figcaption>Schematic, not to scale: retries spread out, then land together in the next batch.</figcaption></figure>
 <!-- /fig:batching -->
 
-On the upside, the retries cost nothing: a failed placement bills nothing, because no container ever runs. And about a third of big runs started entirely within 25 seconds — those are the runs that happened to arrive while the pool was already big.
+On the upside, the retries cost no container time: a failed placement never starts a container, so there's nothing to bill. And about a third of big runs started entirely within 25 seconds — those are the runs that happened to arrive while the pool was already big.
 
 So I'm keeping the jitter. It's the right thing to do and it's free. It just isn't the fix, because the thing it fixes isn't the bottleneck.
 
 # Takeaways
 
-- **Model runners as a pool**, not as one runner per job. A runner takes whatever matching job is first in line, so gate on supply versus demand.
+- **Model runners as a pool**, not as one runner per job. A runner takes whatever matching job GitHub hands it, so gate on supply versus demand.
 - **Delete what you mint.** JIT registrations exist before containers do, and nothing cleans them up for you.
 - **Measure before you tune retries.** Jitter was the textbook fix for the textbook symptom. It spread the retries out and left the waits exactly where they were, because the bottleneck was somewhere else.
 - **Find out which limit you're hitting.** "No container instance" is the same error whether you've hit `max_instances`, Cloudflare is short on machines, or the warm pool is empty. The application's `instances` and `health` fields in the Containers API tell you more than the error does.
 
-The queue went from "go make a coffee" to "barely noticeable" for most runs, and I now know the last two minutes are Cloudflare's pool catching up after a quiet spell, not my Worker. I'll take that.
+The queue went from "go make a coffee" to "barely noticeable" for most runs, and I'm fairly sure the 2-minute waits that are left are Cloudflare's pool catching up after a quiet spell, not my Worker. I'll take that.
 
 Thanks for taking the time to read, and stay safe!
 
 - [1] [Containers architecture](https://developers.cloudflare.com/containers/platform-details/architecture/)
+- [2] [Wrangler containers commands](https://developers.cloudflare.com/workers/wrangler/commands/containers/)
+- [3] [Scheduling policies](https://developers.cloudflare.com/containers/configuration/scheduling-policy/)
