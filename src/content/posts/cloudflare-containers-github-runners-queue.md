@@ -1,7 +1,7 @@
 ---
 title: "Why My CI Jobs Sat Queued for 15 Minutes on Cloudflare Containers"
 published: 2026-12-13
-description: "How I cut GitHub Actions queue waits on Cloudflare Containers from up to 18 minutes to an 18 s median, and the warm-pool floor that's left over."
+description: "How I cut the worst GitHub Actions queue waits on Cloudflare Containers from 30+ minutes to about 2, and why quiet hours are now the slow ones."
 tags: [Cloudflare, CI/CD, DevOps]
 category: CI/CD
 draft: false
@@ -15,8 +15,8 @@ Most of that wait turned out to be my fault, which is the good news, because my 
 
 :::note
 - Two bugs were mine: a boot gate that asked the wrong question, and runner names that collided.
-- Fixing them took the **median queue wait to 14–18 s**.
-- What's left, about 2 minutes on big fan-out runs, most likely comes from **Cloudflare's warm pool for my app running dry**. It keeps about 5 instances ready, and every start past those waits a minute or two. Jittered retries didn't move it.
+- Fixing them **cut the tail, not the median**. The typical job always started in about 18 s. The slowest 10% went from waiting 9 minutes or more to about 2, and the worst from 32 minutes to about 5.
+- What's left most likely comes from **Cloudflare's warm pool**. It sits at about 5 instances while I'm quiet and grows when demand shows up, a minute or two late. So the slowest jobs are the ones that land on a quiet system. Jittered retries didn't move it.
 :::
 
 <!-- fig:queue -->
@@ -32,7 +32,7 @@ The whole thing lives in one Worker (I'll call it my runner Worker):
 3. A cron runs every minute (`"* * * * *"`) as a backstop.
 4. Runners are ephemeral: each one takes a single job and exits when it's done.
 
-The relevant bits of `wrangler.jsonc`: the queue consumer runs with `"max_concurrency": 1`, `"max_batch_size": 10` and `"max_retries": 10`, and the containers are `"instance_type": "standard-2"` (1 vCPU, 6 GiB, 12 GB disk).
+The relevant bits of `wrangler.jsonc`: the queue consumer runs with `"max_concurrency": 1`, `"max_batch_size": 10` and `"max_retries": 10`, and the containers were `"instance_type": "standard-2"` (1 vCPU, 6 GiB, 12 GB disk) for everything in this post. I've since moved to a custom 2 vCPU size, which is a story for another post.
 
 On paper, one webhook, one runner, one job. That last assumption is where it went wrong.
 
@@ -100,7 +100,17 @@ The first reaper run deleted **140 dead registrations** (71 + 60 + 5 + 2 + 2 acr
 
 On the first day after the gate and name fixes: 132 jobs, **median wait 14 s**, p90 135 s, max 191 s. A runner comes online 4 to 23 s after it's minted.
 
-From 8–18 minutes to a median of 14 seconds is the payoff. But that p90 bugged me. Big runs still had a tail of about 2 minutes, and I assumed it was something else of mine — the sweep, probably.
+Over a longer stretch, the fixes cut the tail, not the median:
+
+| | Jobs | Median | p90 | Max |
+|---|---|---|---|---|
+| Before the fixes (Dec 5–11) | 1,188 | 19 s | 528 s | 1,908 s |
+| Right after (Dec 13–14) | 1,162 | 18 s | 125 s | 318 s |
+| Two weeks later (Dec 25–27) | 2,935 | 17 s | 45 s | 194 s |
+
+The last row also has more load, bigger runners and a dispatch fix in it, so I'm not crediting it to any one thing.
+
+The typical job always started in seconds. What the fixes removed was the 8–18 minute stalls, and that's the payoff. But the p90 still bugged me. Big runs still had a tail of about 2 minutes, and I assumed it was something else of mine — the sweep, probably.
 
 # The turning point: actually reading the logs
 
@@ -130,9 +140,21 @@ instances: 5
 health.instances: active 1, healthy 4
 ```
 
-The API describes `instances` as the "number of deployments to create". As far as I can tell, Cloudflare keeps about 5 instances of my image prepared and waiting. A big run takes those in its first 20 seconds, and every start after that waits for a new instance to be prepared, which takes a minute or two. Four placed within 25 seconds, about 6 at the start of every big run, the rest in waves: that's a pool of 5 draining and refilling.
+The API describes `instances` as the "number of deployments to create", and it isn't fixed. I caught it at 20 one morning and back at 5 ten minutes later, and at 26 on a busy day, with no deploy or config change from me in between. So as far as I can tell, about 5 is a floor. Cloudflare keeps that many prepared while I'm quiet and grows the pool once demand shows up, a minute or two later. A big run takes the prepared ones in its first 20 seconds, and the rest wait for the pool to catch up.
 
 I'm calling this the likely explanation, not a proven one. Cloudflare's docs only say it "prepares capacity for new instances" [1], not how many, and I haven't found a documented way to ask for more.
+
+## Quiet is slow
+
+That has a fun consequence: the slowest big runs are the ones that land when nothing else is happening. Here are the late jobs in big runs, the 7th to 12th to start, split by how many container jobs had started in the 10 minutes before:
+
+| Jobs started in the previous 10 min | Late jobs, median wait (Dec 21–25) | Same (Dec 25–27) |
+|---|---|---|
+| Fewer than 10 | 121 s | 98 s |
+| 10–24 | 66 s | 22 s |
+| 25 or more | 22–39 s | 20 s |
+
+On a busy afternoon the pool is already big and a 12-job run barely queues. The first push after a quiet hour pays the full scale-up.
 
 # Jitter: right idea, no win
 
@@ -162,7 +184,7 @@ The wait times didn't care. After jitter, over 587 jobs: median 18 s, p90 125 s,
 
 Two reasons, as far as I can tell:
 
-1. **The warm pool refills in chunks**, roughly 5 or 6 at a time from what I see. Spreading my requests out doesn't help if there's nothing to place them on until the next chunk is ready.
+1. **The pool grows in chunks**, roughly 5 or 6 at a time from what I see. Spreading my requests out doesn't help if there's nothing to place them on until the next chunk is ready.
 2. **My consumer runs one batch at a time** (`max_concurrency: 1`), and it has to, so the pool gate counts correctly. Retries that come due *during* a batch all get delivered together in the next one. The jitter is real, and then the batching squashes it back down.
 
 My favourite example: 7 boots landed in the same second, 10:36:37, even though their delays were nicely spread out. That's the batching.
@@ -171,7 +193,7 @@ My favourite example: 7 boots landed in the same second, 10:36:37, even though t
 <figure class="rq-fig"><svg viewBox="0 0 520 200" role="img" aria-label="Schematic: seven retries come due at different times while the consumer is busy with one batch. All seven are delivered together when the next batch starts."><text x="0" y="40" class="t" text-anchor="start">Retry due</text><text x="0" y="57" class="s" text-anchor="start">(jittered)</text><text x="0" y="108" class="t" text-anchor="start">Consumer</text><text x="0" y="125" class="s" text-anchor="start">batch running</text><text x="0" y="176" class="t" text-anchor="start">Delivered</text><line x1="140" y1="36" x2="505" y2="36" class="g"/><line x1="140" y1="172" x2="505" y2="172" class="g"/><rect x="140" y="104" width="324" height="12" rx="4" fill="currentColor" fill-opacity=".18"/><text x="305" y="98" class="s" text-anchor="middle">one batch at a time (max_concurrency: 1)</text><path d="M150,42 C150,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="150" cy="36" r="5" class="a"/><path d="M190,42 C190,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="190" cy="36" r="5" class="a"/><path d="M235,42 C235,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="235" cy="36" r="5" class="a"/><path d="M268,42 C268,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="268" cy="36" r="5" class="a"/><path d="M310,42 C310,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="310" cy="36" r="5" class="a"/><path d="M352,42 C352,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="352" cy="36" r="5" class="a"/><path d="M395,42 C395,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="395" cy="36" r="5" class="a"/><rect x="462" y="158" width="16" height="28" rx="4" class="a"/><text x="456" y="192" class="s" text-anchor="end">all 7 in the next batch</text><text x="505" y="20" class="s" text-anchor="end">time →</text></svg><figcaption>Schematic, not to scale: retries spread out, then land together in the next batch.</figcaption></figure>
 <!-- /fig:batching -->
 
-On the upside, the retries cost nothing: a failed placement bills nothing, because no container ever runs. And about a third of big runs started entirely within 25 seconds — those are the runs that happened to arrive when the warm pool was full.
+On the upside, the retries cost nothing: a failed placement bills nothing, because no container ever runs. And about a third of big runs started entirely within 25 seconds — those are the runs that happened to arrive while the pool was already big.
 
 So I'm keeping the jitter. It's the right thing to do and it's free. It just isn't the fix, because the thing it fixes isn't the bottleneck.
 
@@ -182,7 +204,7 @@ So I'm keeping the jitter. It's the right thing to do and it's free. It just isn
 - **Measure before you tune retries.** Jitter was the textbook fix for the textbook symptom. It spread the retries out and left the waits exactly where they were, because the bottleneck was somewhere else.
 - **Find out which limit you're hitting.** "No container instance" is the same error whether you've hit `max_instances`, Cloudflare is short on machines, or the warm pool is empty. The application's `instances` and `health` fields in the Containers API tell you more than the error does.
 
-The queue went from "go make a coffee" to "barely noticeable" for most runs, and I now know the last two minutes are a warm pool of 5, not my Worker. I'll take that.
+The queue went from "go make a coffee" to "barely noticeable" for most runs, and I now know the last two minutes are Cloudflare's pool catching up after a quiet spell, not my Worker. I'll take that.
 
 Thanks for taking the time to read, and stay safe!
 
