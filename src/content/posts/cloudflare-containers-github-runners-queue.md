@@ -164,7 +164,7 @@ instances: 5
 health.instances: active 1, healthy 4
 ```
 
-The API describes `instances` as "the initial number of deployments to create" [2], and it isn't fixed. I caught it at 20 one morning and back at 5 ten minutes later, and at 26 on a busy day, with no deploy or config change from me in between. So as far as I can tell, about 5 is a floor. Cloudflare keeps that many prepared while I'm quiet and grows the pool once demand shows up, a minute or two later. A big run takes the prepared ones in its first 20 seconds, and the rest wait for the pool to catch up.
+The API describes `instances` as "the initial number of deployments to create" [2], and it isn't fixed. I caught it at 20 one morning and back at 5 ten minutes later, and at 26 on a busy day, with no deploy or config change from me in between. So as far as I can tell, about 5 was a floor. When no jobs were running, Cloudflare kept that many instances ready, and it grew the pool only a minute or two after jobs started asking for more. A big run took the ready ones in its first 20 seconds, and the rest waited for the pool to catch up.
 
 At this point it was a likely explanation, not a proven one. Cloudflare's docs only say it "prepares capacity for new instances" [3], not how many, and I couldn't find a documented way to ask for more.
 
