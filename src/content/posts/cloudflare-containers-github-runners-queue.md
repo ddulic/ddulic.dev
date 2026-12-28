@@ -7,7 +7,7 @@ category: CI/CD
 draft: false
 ---
 
-I run self-hosted GitHub Actions runners on Cloudflare Containers. For a while, some CI jobs would sit at "Queued" for 8 to 18 minutes before anything happened, while the same runs on other runners started in seconds. Most jobs started fine. The stuck ones were the problem, and nothing was failing. They just… waited.
+I run self-hosted GitHub Actions runners on Cloudflare Containers. For a while, some CI jobs would sit at "Queued" for 8 to 18 minutes, once for 32, before anything happened, while the same runs on other runners started in seconds. Most jobs started fine. The stuck ones were the problem, and nothing was failing. They just… waited.
 
 Most of that wait turned out to be my fault, which is the good news, because my fault is fixable. The last bit wasn't in my code. It took me two wrong guesses (my backstop sweep for stranded jobs, then my retries) to find out it was a Cloudflare setting I'd never touched.
 
@@ -16,8 +16,8 @@ Most of that wait turned out to be my fault, which is the good news, because my 
 :::note
 - Two bugs were mine: a boot gate (the check that decides whether to start a container) that asked the wrong question, and runner names that collided.
 - Fixing them **cut the tail, not the median**. The typical job started in 17–19 s throughout. The p90, the wait that 1 job in 10 goes over, went from nearly 9 minutes to about 2 right after the fixes, and 45 s two weeks later. The worst went from 32 minutes to about 5.
-- The leftover wait came from **Cloudflare's `default` scheduling policy**. It keeps a small warm pool of about 5 container instances ready and grows it a minute or two after demand shows up, so big runs that landed after a quiet spell waited about 2 minutes. Jittered retries didn't move it.
-- Switching to the **`durable_object` policy**, where each Durable Object starts its own container, took cold starts from a median of 86 s to 0.6 s in a controlled test. In its first 18 hours of real traffic, a quiet holiday stretch, 9 in 10 jobs started within 11 s. It costs the same. `default` is deprecated anyway, but switching means a new container application.
+- The leftover wait came from **Cloudflare's `default` scheduling policy**. From what I measured, it kept about 5 instances ready and grew the pool a minute or two after demand showed up (Cloudflare doesn't document the size), so big runs that landed after a quiet spell waited about 2 minutes. Jittered retries didn't move it.
+- Switching to the **`durable_object` policy** (in public beta), where each Durable Object starts its own container, took cold starts from a median of 86 s to 0.6 s in a controlled test. In its first 18 hours of real traffic, a quiet holiday stretch, 9 in 10 jobs started within 11 s. In 18 hours of usage data, the cost per minute of job was flat. `default` is deprecated anyway, but switching means a new container application.
 :::
 
 <!-- fig:queue -->
@@ -109,11 +109,11 @@ Wait, here and everywhere below, is the time from GitHub creating a job to the j
 | Right after (Dec 13–14) | 1,162 | 18 s | 125 s | 318 s |
 | Two weeks later (Dec 25–27) | 2,935 | 17 s | 45 s | 194 s |
 
-More load can keep the pool warm, so is the drop just load? Not right after the fixes. Take the big runs, the ones that start 10 or more jobs at once, that had the system nearly to themselves (fewer than 5 other jobs queued within 5 minutes either side). Their p90 was 556 s before the fixes, 123 s on Dec 13–14 and 112 s the week after.
+More load can keep the pool warm, so is the drop just load? Not right after the fixes. Take the big runs, the ones that start 10 or more jobs at once, that had the system nearly to themselves (fewer than 5 other jobs queued within 5 minutes either side). Their p90 was 556 s before the fixes, 123 s on Dec 13–14 and 112 s on Dec 15–21.
 
-The last row also has more load, the 2 vCPU runners and a Dec 25 dispatch fix (a second read to confirm a pool shortage before booting) in it, so I'm not crediting it to any one thing.
+The last row also has more load, the 2 vCPU runners and a Dec 25 fix to the pool check (a second read to confirm a shortage before booting) in it, so I'm not crediting it to any one thing.
 
-The typical job always started in seconds. What the fixes removed was the 8–18 minute stalls, and that's the payoff. But the p90 still bugged me. Big runs still had a tail of about 2 minutes, and I assumed it was something else of mine — the sweep, probably.
+The typical job always started in seconds. What the fixes removed was the multi-minute stalls, and that's the payoff. But the p90 still bugged me. Big runs still had a tail of about 2 minutes, and I assumed it was something else of mine — the sweep, probably.
 
 # The turning point: actually reading the logs
 
@@ -133,7 +133,7 @@ That's not my sweep. **Cloudflare refused the placement**, again and again, and 
 
 ## Whose limit, though?
 
-That error is less specific than it looks. The `@cloudflare/containers` library's own message for it says it's "likely because you have reached your max concurrent instance count" [1], which for me was `"max_instances": 50`. A big run is 12–13 jobs plus whatever else happens to be running, nowhere near 50. "Cloudflare is out of machines" didn't fit either: the misses came in the same shape every time.
+That error is less specific than it looks. The `@cloudflare/containers` library's own message for it says it's "likely because you have reached your max concurrent instance count (set in wrangler config) or are you currently provisioning the Container" [1]. The first half meant `"max_instances": 50` for me. A big run is 12–13 jobs plus whatever else happens to be running, nowhere near 50. "Cloudflare is out of machines" didn't fit either: the misses came in the same shape every time.
 
 The Containers API had a better answer. My container application reported this:
 
@@ -151,7 +151,7 @@ One more clue: I never set `scheduling_policy`, so my app ran on the `default` p
 
 ## Quiet is slow
 
-That has a fun consequence: the slowest big runs are the ones that land when nothing else is happening. Here are the late jobs in big runs, the second half to start (7th to 12th), split by how many container jobs had started in the 10 minutes before. The two blue periods are either side of that Dec 25 dispatch fix:
+That has a fun consequence: the slowest big runs are the ones that land when nothing else is happening. Here are the late jobs in big runs, the second half to start (7th to 12th), split by how many container jobs had started in the 10 minutes before. The two blue periods are either side of that Dec 25 pool-check fix:
 
 <!-- fig:quiet -->
 <figure class="rq-fig"><svg viewBox="0 0 520 284" role="img" aria-label="Median wait of the late jobs in big runs, by how many container jobs started in the previous 10 minutes. Under 10 jobs: 121 s on Dec 21 to 25, 98 s on Dec 25 to 27, 11 s after the scheduling policy switch. 10 to 24 jobs: 66 s, 22 s and 10 s. 25 or more: 24 s, 20 s and 10 s."><rect x="150" y="10" width="22" height="10" rx="3" class="a" opacity=".45"/><text x="178" y="20" class="s" text-anchor="start">Dec 21–25</text><rect x="262" y="10" width="22" height="10" rx="3" class="a"/><text x="290" y="20" class="s" text-anchor="start">Dec 25–27</text><rect x="374" y="10" width="22" height="10" rx="3" class="c"/><text x="402" y="20" class="s" text-anchor="start">After the switch</text><line x1="150" y1="40" x2="150" y2="256" class="g"/><text x="150" y="274" class="s" text-anchor="start">0 s</text><line x1="221" y1="40" x2="221" y2="256" class="g"/><text x="221" y="274" class="s" text-anchor="middle">30 s</text><line x1="292" y1="40" x2="292" y2="256" class="g"/><text x="292" y="274" class="s" text-anchor="middle">60 s</text><line x1="363" y1="40" x2="363" y2="256" class="g"/><text x="363" y="274" class="s" text-anchor="middle">90 s</text><line x1="434" y1="40" x2="434" y2="256" class="g"/><text x="434" y="274" class="s" text-anchor="middle">120 s</text><line x1="505" y1="40" x2="505" y2="256" class="g"/><text x="505" y="274" class="s" text-anchor="end">150 s</text><line x1="150" y1="256" x2="505" y2="256" class="ax"/><text x="0" y="60" class="t" text-anchor="start">Quiet</text><text x="0" y="77" class="s" text-anchor="start">under 10 jobs</text><rect x="150" y="48" width="286.4" height="11" rx="3" class="a" opacity=".45"/><text x="442.4" y="58" class="s" text-anchor="start">121 s</text><rect x="150" y="63" width="231.9" height="11" rx="3" class="a"/><text x="387.9" y="73" class="s" text-anchor="start">98 s</text><rect x="150" y="78" width="26.0" height="11" rx="3" class="c"/><text x="182.0" y="88" class="s" text-anchor="start">11 s</text><text x="0" y="132" class="t" text-anchor="start">Moderate</text><text x="0" y="149" class="s" text-anchor="start">10–24 jobs</text><rect x="150" y="120" width="156.2" height="11" rx="3" class="a" opacity=".45"/><text x="312.2" y="130" class="s" text-anchor="start">66 s</text><rect x="150" y="135" width="52.1" height="11" rx="3" class="a"/><text x="208.1" y="145" class="s" text-anchor="start">22 s</text><rect x="150" y="150" width="23.7" height="11" rx="3" class="c"/><text x="179.7" y="160" class="s" text-anchor="start">10 s</text><text x="0" y="204" class="t" text-anchor="start">Busy</text><text x="0" y="221" class="s" text-anchor="start">25 or more</text><rect x="150" y="192" width="56.8" height="11" rx="3" class="a" opacity=".45"/><text x="212.8" y="202" class="s" text-anchor="start">24 s</text><rect x="150" y="207" width="47.3" height="11" rx="3" class="a"/><text x="203.3" y="217" class="s" text-anchor="start">20 s</text><rect x="150" y="222" width="23.7" height="11" rx="3" class="c"/><text x="179.7" y="232" class="s" text-anchor="start">10 s</text></svg><figcaption>Median wait of the late jobs in big runs, by how many container jobs started in the 10 minutes before. The blue bars are 114 to 240 jobs each; the green ones, from the first 18 hours after the switch at the end of this post, are 12 to 48.</figcaption></figure>
@@ -161,7 +161,7 @@ On a busy afternoon the pool was already big and a 12-job run barely queued. The
 
 # Jitter: right idea, no win
 
-The waves looked like they had an obvious cause. My retry delay was a pure function of the attempt number, so a burst of failures retried in lockstep and asked for capacity all at once. Textbook thundering herd.
+The waves looked like they had an obvious cause. My retry delay was a pure function of the attempt number, so a burst of failures retried in lockstep and asked for capacity all at once. A classic thundering herd.
 
 So I added jitter: each retry delay is now the base delay (15, 30, 60, 120, 240, then capped at 300 s) times a random ×0.5 to ×1.5.
 
@@ -186,9 +186,9 @@ So I'm keeping the jitter. It's the right thing to do and it's free. It just isn
 
 # The fix was a scheduling policy
 
-So I went back to that clue. The `default` policy keeps a pool. `durable_object` doesn't: each Durable Object starts its own container when asked. Switching isn't a flag, though. The policy is fixed when an application is created, so it meant a new container application, a new Durable Object class, and a cap of my own, because `durable_object` has no `max_instances`. My cap of 50 now lives in a separate Durable Object that hands out slots.
+So I went back to that clue. The `default` policy keeps a pool. `durable_object` doesn't: each Durable Object starts its own container when asked. Switching isn't a flag, though. The policy is fixed when an application is created, so it meant a new container application, a new Durable Object class, and a cap of my own, because `durable_object` has no `max_instances` (running instances still count toward account limits [5]). Cloudflare has a migration guide for all of this [6]. My cap of 50 now lives in a separate Durable Object that hands out slots.
 
-Before switching, I tested both side by side. A test Worker started 13 containers at once on each policy, waited, and did it again. Warm, with rounds about 4.5 minutes apart, both were fast: a median start of 0.8 s on `default` and 0.6 s on `durable_object`. Then I let them sit for 21 quiet minutes before each round:
+Before switching, I tested both side by side. A test Worker started 13 containers at once on each policy, waited, and did it again. Each start is timed from the start call until a tiny HTTP server inside the container answers, the same way on both, so it's placement and boot, not a full runner coming online. Warm, with rounds about 4.5 minutes apart, both were fast: a median start of 0.8 s on `default` and 0.6 s on `durable_object`. Then I let them sit for 21 quiet minutes before each round:
 
 | After 21 quiet minutes, 39 starts each | `default` | `durable_object` |
 |---|---|---|
@@ -211,7 +211,7 @@ Then real traffic. In the first 18 hours after the switch, from 17\:07 UTC on De
 | Two weeks after the fixes (Dec 25–27) | 2,935 | 17 s | 45 s | 194 s |
 | After the switch (Dec 27–28) | 608 | 8 s | 11 s | 52 s |
 
-Part of the drop in the median is the dispatch change below, which landed the same day. Most of the quiet-spell gain is the policy, though: a batch that waits at most a second can't account for 87 s. The late jobs in big runs that landed after a quiet 10 minutes now wait a median of 11 s, down from 98 s (the green bars in the quiet chart). Five big runs had the system to themselves. Their jobs waited a median of 10 s, against 84 s for the six like them in the two days before.
+Part of the drop in the median is the dispatch change below, which landed the same day. Most of the quiet-spell gain is the policy, though. The dispatch change cut the batch wait from 5 s to 1 s and registered runners in parallel instead of about a second each, which saves at most about 13 s for the last job in a batch. The late jobs in big runs that landed after a quiet 10 minutes now wait a median of 11 s, down from 98 s (the green bars in the quiet chart). Five big runs had the system to themselves, by the same test as earlier (fewer than 5 other jobs within 5 minutes). Their jobs waited a median of 10 s, against 84 s for the six like them in the two days before.
 
 The slowest of the five was the first run of the morning, after 9 and a half hours with no jobs at all. Every job in it waited 22–37 s, all of them about the same, not the old 5 fast and the rest stuck. That looks like the image load again, this time after a long idle. It's one morning, so it's a data point, not a pattern yet.
 
@@ -221,7 +221,7 @@ I also made the dispatch a little faster on the same day. The queue now waits at
 
 ## What it costs
 
-Nothing extra, as far as I can measure. Containers bill for every 10 ms an instance is actually running [6], the same on both policies, so the question is whether either one keeps containers running longer. Cloudflare's GraphQL Analytics API has allocated memory, disk and CPU-seconds per container application per hour (`containersUsageAdaptiveGroups`), so I compared the old application's last two days with the new one's first 18 hours. Usage comes in whole hours, so the job counts differ slightly from the tables above:
+Nothing extra, as far as I can measure. Containers bill for every 10 ms an instance is actually running [7], the same on both policies, so the question is whether either one keeps containers running longer. Cloudflare's GraphQL Analytics API has allocated memory, disk and CPU-seconds per container application per hour (`containersUsageAdaptiveGroups`), so I compared the old application's last two days with the new one's first 18 hours. Usage comes in whole hours, so the job counts differ slightly from the tables above:
 
 | | `default` (Dec 25–27) | `durable_object` (Dec 27–28) |
 |---|---|---|
@@ -230,9 +230,9 @@ Nothing extra, as far as I can measure. Containers bill for every 10 ms an insta
 | Container time ÷ job time | 1.07 | 1.05 |
 | Cost per minute of job, at list prices | \$0.0028 | \$0.0028 |
 
-The cost per job dropped too, from \$0.0060 to \$0.0045, but that's the job mix: the median job ran 112 s before and 93 s after. Per minute of job, it's flat.
+The cost per job dropped too, from \$0.0060 to \$0.0045, but that's the job mix: the average job ran 128 s before and 98 s after. Per minute of job, it's flat.
 
-Two things I expected to show up didn't. The warm pool on `default` never made it onto the bill: hours with no jobs have no usage at all, so those 5 instances were ready, not running. And the slot counter, the extra Durable Object that holds my cap of 50, takes two requests per job, about 1,200 over those 18 hours and 38 s of wall time in total. At Durable Objects' prices, that rounds to zero.
+Two things I expected to show up didn't. The warm pool on `default` never made it onto the bill: hours with no jobs have no usage at all. Cloudflare says so too: "You are only charged for actively running instances, not for prepared images that are not running" [3]. And the slot counter, the extra Durable Object that holds my cap of 50, takes two requests per job, about 1,200 over those 18 hours and 38 s of wall time in total. At Durable Objects' prices, that rounds to zero.
 
 # Takeaways
 
@@ -251,4 +251,5 @@ Thanks for taking the time to read, and stay safe!
 - [3] [Containers architecture](https://developers.cloudflare.com/containers/platform-details/architecture/)
 - [4] [Wrangler containers commands](https://developers.cloudflare.com/workers/wrangler/commands/containers/)
 - [5] [Scheduling policies](https://developers.cloudflare.com/containers/configuration/scheduling-policy/)
-- [6] [Containers pricing](https://developers.cloudflare.com/containers/platform/pricing/)
+- [6] [Migrate to the Durable Object scheduling policy](https://developers.cloudflare.com/containers/guides/migrate-to-durable-object-scheduling-policy/)
+- [7] [Containers pricing](https://developers.cloudflare.com/containers/platform/pricing/)
