@@ -99,9 +99,7 @@ The first reaper run deleted **140 dead registrations** (71 + 60 + 5 + 2 + 2 acr
 
 # The numbers after the fixes
 
-For the rest of the day the gate and name fixes went out (Dec 12): 132 jobs, **median wait 14 s**, p90 135 s, max 191 s. A runner comes online 4 to 23 s after it's minted.
-
-Wait, here and everywhere below, is the time from GitHub creating a job to the job starting, as GitHub reports it, for jobs on my containers. Over a longer stretch, the fixes cut the tail, not the median:
+Wait, here and everywhere in this post, is the time from GitHub creating a job to the job starting, as GitHub reports it, for jobs on my containers. Over a longer stretch, the fixes cut the tail, not the median:
 
 | | Jobs | Median | p90 | Max |
 |---|---|---|---|---|
@@ -131,9 +129,32 @@ Here's a 12-job run. All 12 jobs were queued at 17\:41\:40. Four containers were
 
 That's not my sweep. **Cloudflare refused the placement**, again and again, and when capacity did appear, my retries all arrived together, in two waves. Why it refused is the next question.
 
-## Whose limit, though?
+# Jitter: right idea, no win
 
-That error is less specific than it looks. The `@cloudflare/containers` library's own message for it says it's "likely because you have reached your max concurrent instance count (set in wrangler config) or are you currently provisioning the Container" [1]. The first half meant `"max_instances": 50` for me. A big run is 12–13 jobs plus whatever else happens to be running, nowhere near 50. "Cloudflare is out of machines" didn't fit either: the misses came in the same shape every time.
+First, though, the waves looked like they had an obvious cause. My retry delay was a pure function of the attempt number, so a burst of failures retried in lockstep and asked for capacity all at once. A classic thundering herd.
+
+So I added jitter: each retry delay is now the base delay (15, 30, 60, 120, 240, then capped at 300 s) times a random ×0.5 to ×1.5.
+
+And it works, in the logs: 241 retries, spread out from 8 to 45 seconds instead of bunched up.
+
+The wait times didn't care. Jitter went out the same evening as the fixes, so the Dec 13–14 row above already has it. In its first day, over 587 jobs: median 18 s, p90 125 s, max 212 s, against a p90 of 135 s and max of 191 s in the hours before it. Basically the same. Big runs (12–13 jobs) still showed about 6 jobs starting within 20 seconds and the rest at 100–145 s.
+
+Two reasons, as far as I can tell:
+
+1. **Capacity arrived in chunks**, roughly 5 or 6 at a time from what I saw. Spreading my requests out doesn't help if there's nothing to place them on until the next chunk is ready.
+2. **My consumer runs one batch at a time** (`max_concurrency: 1`), and it has to: the pool gate compares queued jobs with idle and booting runners, and two batches running at once would both see the same shortage and boot twice. Retries that come due *during* a batch all get delivered together in the next one. The jitter is real, and then the batching squashes it back down.
+
+My favourite example: 7 boots landed in the same second, 10\:36\:37, even though their delays were nicely spread out. That's the batching.
+
+<!-- fig:batching -->
+<figure class="rq-fig"><svg viewBox="0 0 520 200" role="img" aria-label="Schematic: seven retries come due at different times while the consumer is busy with one batch. All seven are delivered together when the next batch starts."><text x="0" y="40" class="t" text-anchor="start">Retry due</text><text x="0" y="57" class="s" text-anchor="start">(jittered)</text><text x="0" y="108" class="t" text-anchor="start">Consumer</text><text x="0" y="125" class="s" text-anchor="start">batch running</text><text x="0" y="176" class="t" text-anchor="start">Delivered</text><line x1="140" y1="36" x2="505" y2="36" class="g"/><line x1="140" y1="172" x2="505" y2="172" class="g"/><rect x="140" y="104" width="324" height="12" rx="4" fill="currentColor" fill-opacity=".18"/><text x="305" y="98" class="s" text-anchor="middle">one batch at a time (max_concurrency: 1)</text><path d="M150,42 C150,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="150" cy="36" r="5" class="a"/><path d="M190,42 C190,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="190" cy="36" r="5" class="a"/><path d="M235,42 C235,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="235" cy="36" r="5" class="a"/><path d="M268,42 C268,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="268" cy="36" r="5" class="a"/><path d="M310,42 C310,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="310" cy="36" r="5" class="a"/><path d="M352,42 C352,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="352" cy="36" r="5" class="a"/><path d="M395,42 C395,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="395" cy="36" r="5" class="a"/><rect x="462" y="158" width="16" height="28" rx="4" class="a"/><text x="456" y="192" class="s" text-anchor="end">all 7 in the next batch</text><text x="505" y="20" class="s" text-anchor="end">time →</text></svg><figcaption>Schematic, not to scale: retries spread out, then land together in the next batch.</figcaption></figure>
+<!-- /fig:batching -->
+
+So I'm keeping the jitter. It's the right thing to do, and it's free: a failed placement never starts a container, so there's nothing to bill. It just isn't the fix, because the thing it fixes isn't the bottleneck.
+
+# Whose limit, though?
+
+Back to why Cloudflare refused. The "no container instance" error is less specific than it looks. The `@cloudflare/containers` library's own message for it says it's "likely because you have reached your max concurrent instance count (set in wrangler config) or are you currently provisioning the Container" [1]. The first half meant `"max_instances": 50` for me. A big run is 12–13 jobs plus whatever else happens to be running, nowhere near 50. "Cloudflare is out of machines" didn't fit either: the misses came in the same shape every time.
 
 The Containers API had a better answer. My container application reported this:
 
@@ -147,42 +168,17 @@ The API describes `instances` as "the initial number of deployments to create" [
 
 At this point it was a likely explanation, not a proven one. Cloudflare's docs only say it "prepares capacity for new instances" [3], not how many, and I couldn't find a documented way to ask for more.
 
-One more clue: I never set `scheduling_policy`, so my app ran on the `default` policy. Cloudflare's docs describe that as the Containers scheduler maintaining "the requested number of instances" [4], which sounded a lot like the pool I was seeing. `default` is also deprecated now, in favour of `durable_object`, where each Durable Object starts its own instance [5]. I'll come back to that.
-
 ## Quiet is slow
 
-That has a fun consequence: the slowest big runs are the ones that land when nothing else is happening. Here are the late jobs in big runs, the second half to start (7th to 12th), split by how many container jobs had started in the 10 minutes before. The two blue periods are either side of that Dec 25 pool-check fix:
+A pool that grows late has a fun consequence: the slowest big runs are the ones that land when nothing else is happening. Here are the late jobs in big runs, the second half to start (7th to 12th), split by how many container jobs had started in the 10 minutes before. The two periods are either side of that Dec 25 pool-check fix:
 
 <!-- fig:quiet -->
-<figure class="rq-fig"><svg viewBox="0 0 520 284" role="img" aria-label="Median wait of the late jobs in big runs, by how many container jobs started in the previous 10 minutes. Under 10 jobs: 121 s on Dec 21 to 25, 98 s on Dec 25 to 27, 11 s after the scheduling policy switch. 10 to 24 jobs: 66 s, 22 s and 10 s. 25 or more: 24 s, 20 s and 10 s."><rect x="150" y="10" width="22" height="10" rx="3" class="a" opacity=".45"/><text x="178" y="20" class="s" text-anchor="start">Dec 21–25</text><rect x="262" y="10" width="22" height="10" rx="3" class="a"/><text x="290" y="20" class="s" text-anchor="start">Dec 25–27</text><rect x="374" y="10" width="22" height="10" rx="3" class="c"/><text x="402" y="20" class="s" text-anchor="start">After the switch</text><line x1="150" y1="40" x2="150" y2="256" class="g"/><text x="150" y="274" class="s" text-anchor="start">0 s</text><line x1="221" y1="40" x2="221" y2="256" class="g"/><text x="221" y="274" class="s" text-anchor="middle">30 s</text><line x1="292" y1="40" x2="292" y2="256" class="g"/><text x="292" y="274" class="s" text-anchor="middle">60 s</text><line x1="363" y1="40" x2="363" y2="256" class="g"/><text x="363" y="274" class="s" text-anchor="middle">90 s</text><line x1="434" y1="40" x2="434" y2="256" class="g"/><text x="434" y="274" class="s" text-anchor="middle">120 s</text><line x1="505" y1="40" x2="505" y2="256" class="g"/><text x="505" y="274" class="s" text-anchor="end">150 s</text><line x1="150" y1="256" x2="505" y2="256" class="ax"/><text x="0" y="60" class="t" text-anchor="start">Quiet</text><text x="0" y="77" class="s" text-anchor="start">under 10 jobs</text><rect x="150" y="48" width="286.4" height="11" rx="3" class="a" opacity=".45"/><text x="442.4" y="58" class="s" text-anchor="start">121 s</text><rect x="150" y="63" width="231.9" height="11" rx="3" class="a"/><text x="387.9" y="73" class="s" text-anchor="start">98 s</text><rect x="150" y="78" width="26.0" height="11" rx="3" class="c"/><text x="182.0" y="88" class="s" text-anchor="start">11 s</text><text x="0" y="132" class="t" text-anchor="start">Moderate</text><text x="0" y="149" class="s" text-anchor="start">10–24 jobs</text><rect x="150" y="120" width="156.2" height="11" rx="3" class="a" opacity=".45"/><text x="312.2" y="130" class="s" text-anchor="start">66 s</text><rect x="150" y="135" width="52.1" height="11" rx="3" class="a"/><text x="208.1" y="145" class="s" text-anchor="start">22 s</text><rect x="150" y="150" width="23.7" height="11" rx="3" class="c"/><text x="179.7" y="160" class="s" text-anchor="start">10 s</text><text x="0" y="204" class="t" text-anchor="start">Busy</text><text x="0" y="221" class="s" text-anchor="start">25 or more</text><rect x="150" y="192" width="56.8" height="11" rx="3" class="a" opacity=".45"/><text x="212.8" y="202" class="s" text-anchor="start">24 s</text><rect x="150" y="207" width="47.3" height="11" rx="3" class="a"/><text x="203.3" y="217" class="s" text-anchor="start">20 s</text><rect x="150" y="222" width="23.7" height="11" rx="3" class="c"/><text x="179.7" y="232" class="s" text-anchor="start">10 s</text></svg><figcaption>Median wait of the late jobs in big runs, by how many container jobs started in the 10 minutes before. The blue bars are 114 to 240 jobs each; the green ones, from the first 18 hours after the switch at the end of this post, are 12 to 48.</figcaption></figure>
+<figure class="rq-fig"><svg viewBox="0 0 520 236" role="img" aria-label="Median wait of the late jobs in big runs, by how many container jobs started in the previous 10 minutes. Under 10 jobs: 121 s on Dec 21 to 25, 98 s on Dec 25 to 27. 10 to 24 jobs: 66 s and 22 s. 25 or more: 24 s and 20 s."><rect x="150" y="10" width="22" height="10" rx="3" class="a" opacity=".45"/><text x="178" y="20" class="s" text-anchor="start">Dec 21–25</text><rect x="270" y="10" width="22" height="10" rx="3" class="a"/><text x="298" y="20" class="s" text-anchor="start">Dec 25–27</text><line x1="150" y1="40" x2="150" y2="208" class="g"/><text x="150" y="226" class="s" text-anchor="start">0 s</text><line x1="221" y1="40" x2="221" y2="208" class="g"/><text x="221" y="226" class="s" text-anchor="middle">30 s</text><line x1="292" y1="40" x2="292" y2="208" class="g"/><text x="292" y="226" class="s" text-anchor="middle">60 s</text><line x1="363" y1="40" x2="363" y2="208" class="g"/><text x="363" y="226" class="s" text-anchor="middle">90 s</text><line x1="434" y1="40" x2="434" y2="208" class="g"/><text x="434" y="226" class="s" text-anchor="middle">120 s</text><line x1="505" y1="40" x2="505" y2="208" class="g"/><text x="505" y="226" class="s" text-anchor="end">150 s</text><line x1="150" y1="208" x2="505" y2="208" class="ax"/><text x="0" y="58" class="t" text-anchor="start">Quiet</text><text x="0" y="75" class="s" text-anchor="start">under 10 jobs</text><rect x="150" y="48" width="286.4" height="11" rx="3" class="a" opacity=".45"/><text x="442.4" y="58" class="s" text-anchor="start">121 s</text><rect x="150" y="63" width="231.9" height="11" rx="3" class="a"/><text x="387.9" y="73" class="s" text-anchor="start">98 s</text><text x="0" y="114" class="t" text-anchor="start">Moderate</text><text x="0" y="131" class="s" text-anchor="start">10–24 jobs</text><rect x="150" y="104" width="156.2" height="11" rx="3" class="a" opacity=".45"/><text x="312.2" y="114" class="s" text-anchor="start">66 s</text><rect x="150" y="119" width="52.1" height="11" rx="3" class="a"/><text x="208.1" y="129" class="s" text-anchor="start">22 s</text><text x="0" y="170" class="t" text-anchor="start">Busy</text><text x="0" y="187" class="s" text-anchor="start">25 or more</text><rect x="150" y="160" width="56.8" height="11" rx="3" class="a" opacity=".45"/><text x="212.8" y="170" class="s" text-anchor="start">24 s</text><rect x="150" y="175" width="47.3" height="11" rx="3" class="a"/><text x="203.3" y="185" class="s" text-anchor="start">20 s</text></svg><figcaption>Median wait of the late jobs in big runs, by how many container jobs started in the 10 minutes before. Each bar is 114 to 240 jobs.</figcaption></figure>
 <!-- /fig:quiet -->
 
 On a busy afternoon the pool was already big and a 12-job run barely queued. The first push after a quiet spell paid the full scale-up.
 
-# Jitter: right idea, no win
-
-The waves looked like they had an obvious cause. My retry delay was a pure function of the attempt number, so a burst of failures retried in lockstep and asked for capacity all at once. A classic thundering herd.
-
-So I added jitter: each retry delay is now the base delay (15, 30, 60, 120, 240, then capped at 300 s) times a random ×0.5 to ×1.5.
-
-And it works, in the logs: 241 retries, spread out from 8 to 45 seconds instead of bunched up.
-
-The wait times didn't care. Jitter went out the same evening as the fixes, so the Dec 13–14 row above already has it. In its first day, over 587 jobs: median 18 s, p90 125 s, max 212 s. Basically the same as the hours before it. Big runs (12–13 jobs) still showed about 6 jobs starting within 20 seconds and the rest at 100–145 s.
-
-Two reasons, as far as I can tell:
-
-1. **The pool grew in chunks**, roughly 5 or 6 at a time from what I saw. Spreading my requests out doesn't help if there's nothing to place them on until the next chunk is ready.
-2. **My consumer runs one batch at a time** (`max_concurrency: 1`), and it has to: the pool gate compares queued jobs with idle and booting runners, and two batches running at once would both see the same shortage and boot twice. Retries that come due *during* a batch all get delivered together in the next one. The jitter is real, and then the batching squashes it back down.
-
-My favourite example: 7 boots landed in the same second, 10\:36\:37, even though their delays were nicely spread out. That's the batching.
-
-<!-- fig:batching -->
-<figure class="rq-fig"><svg viewBox="0 0 520 200" role="img" aria-label="Schematic: seven retries come due at different times while the consumer is busy with one batch. All seven are delivered together when the next batch starts."><text x="0" y="40" class="t" text-anchor="start">Retry due</text><text x="0" y="57" class="s" text-anchor="start">(jittered)</text><text x="0" y="108" class="t" text-anchor="start">Consumer</text><text x="0" y="125" class="s" text-anchor="start">batch running</text><text x="0" y="176" class="t" text-anchor="start">Delivered</text><line x1="140" y1="36" x2="505" y2="36" class="g"/><line x1="140" y1="172" x2="505" y2="172" class="g"/><rect x="140" y="104" width="324" height="12" rx="4" fill="currentColor" fill-opacity=".18"/><text x="305" y="98" class="s" text-anchor="middle">one batch at a time (max_concurrency: 1)</text><path d="M150,42 C150,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="150" cy="36" r="5" class="a"/><path d="M190,42 C190,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="190" cy="36" r="5" class="a"/><path d="M235,42 C235,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="235" cy="36" r="5" class="a"/><path d="M268,42 C268,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="268" cy="36" r="5" class="a"/><path d="M310,42 C310,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="310" cy="36" r="5" class="a"/><path d="M352,42 C352,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="352" cy="36" r="5" class="a"/><path d="M395,42 C395,120 470,110 470,158" fill="none" class="la" stroke-opacity=".35"/><circle cx="395" cy="36" r="5" class="a"/><rect x="462" y="158" width="16" height="28" rx="4" class="a"/><text x="456" y="192" class="s" text-anchor="end">all 7 in the next batch</text><text x="505" y="20" class="s" text-anchor="end">time →</text></svg><figcaption>Schematic, not to scale: retries spread out, then land together in the next batch.</figcaption></figure>
-<!-- /fig:batching -->
-
-On the upside, the retries cost no container time: a failed placement never starts a container, so there's nothing to bill. And about a third of big runs started entirely within 25 seconds — mostly the ones that arrived while the pool was already big.
-
-So I'm keeping the jitter. It's the right thing to do and it's free. It just isn't the fix, because the thing it fixes isn't the bottleneck.
+One more clue: I never set `scheduling_policy`, so my app ran on the `default` policy. Cloudflare's docs describe that as the Containers scheduler maintaining "the requested number of instances" [4], which sounded a lot like the pool I was seeing. `default` is also deprecated now, in favour of `durable_object`, where each Durable Object starts its own instance [5]. I'll come back to that.
 
 # The fix was a scheduling policy
 
@@ -211,7 +207,7 @@ Then real traffic. In the first 18 hours after the switch, from 17\:07 UTC on De
 | Two weeks after the fixes (Dec 25–27) | 2,935 | 17 s | 45 s | 194 s |
 | After the switch (Dec 27–28) | 608 | 8 s | 11 s | 52 s |
 
-Part of the drop in the median is the dispatch change below, which landed the same day. Most of the quiet-spell gain is the policy, though. The dispatch change cut the batch wait from 5 s to 1 s and registered runners in parallel instead of about a second each, which saves at most about 13 s for the last job in a batch. The late jobs in big runs that landed after a quiet 10 minutes now wait a median of 11 s, down from 98 s (the green bars in the quiet chart). Five big runs had the system to themselves, by the same test as earlier (fewer than 5 other jobs within 5 minutes). Their jobs waited a median of 10 s, against 84 s for the six like them in the two days before.
+Part of the drop in the median is the dispatch change below, which landed the same day. Most of the quiet-spell gain is the policy, though. The dispatch change cut the batch wait from 5 s to 1 s and registered runners in parallel instead of about a second each, which saves at most about 13 s for the last job in a batch. The late jobs in big runs that landed after a quiet 10 minutes now wait a median of 11 s, down from 98 s in the quiet chart. Moderate and busy spells are at 10 s too. Five big runs had the system to themselves, by the same test as earlier (fewer than 5 other jobs within 5 minutes). Their jobs waited a median of 10 s, against 84 s for the six like them in the two days before.
 
 The slowest of the five was the first run of the morning, after 9 and a half hours with no jobs at all. Every job in it waited 22–37 s, all of them about the same, not the old 5 fast and the rest stuck. That looks like the image load again, this time after a long idle. It's one morning, so it's a data point, not a pattern yet.
 
@@ -236,13 +232,13 @@ Two things I expected to show up didn't. The warm pool on `default` never made i
 
 # Takeaways
 
-- **Model runners as a pool**, not as one runner per job. A runner takes whatever matching job GitHub hands it, so gate on supply versus demand.
-- **Delete what you mint.** JIT registrations exist before containers do, and nothing cleans them up for you.
-- **Measure before you tune retries.** Jitter was the textbook fix for the textbook symptom. It spread the retries out and left the waits roughly where they were, because the bottleneck was somewhere else.
-- **Find out which limit you're hitting.** "No container instance" is the same error whether you've hit `max_instances`, Cloudflare is short on machines, or the warm pool is empty. The application's `instances` and `health` fields in the Containers API tell you more than the error does.
-- **Check your scheduling policy, and test cold.** On `default`, Cloudflare holds a small pool for you and grows it late. Warm, the two policies looked identical. The difference only showed after 21 quiet minutes.
+- Model runners as a pool, not as one runner per job. A runner takes whatever matching job GitHub hands it, so gate on supply versus demand.
+- Delete what you mint. JIT registrations exist before containers do, and nothing cleans them up for you.
+- Measure before you tune retries. Jitter was the textbook fix for the textbook symptom. It spread the retries out and left the waits roughly where they were, because the bottleneck was somewhere else.
+- Find out which limit you're hitting. "No container instance" is the same error whether you've hit `max_instances`, Cloudflare is short on machines, or the warm pool is empty. The application's `instances` and `health` fields in the Containers API tell you more than the error does.
+- Check your scheduling policy, and test cold. On `default`, Cloudflare holds a small pool for you and grows it late. Warm, the two policies looked identical. The difference only showed after 21 quiet minutes.
 
-The queue went from "go make a coffee" to "barely noticeable", and the last two minutes turned out not to be something I had to live with. It was a setting I'd never touched. I'll take that.
+The queue went from "go make a coffee" to "barely noticeable", and the last two minutes I'd half accepted are mostly gone too. It was a setting I'd never touched. I'll take that.
 
 Thanks for taking the time to read, and stay safe!
 
