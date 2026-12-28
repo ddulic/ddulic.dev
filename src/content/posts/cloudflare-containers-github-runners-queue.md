@@ -217,7 +217,7 @@ I also made the dispatch a little faster on the same day. The queue now waits at
 
 ## What it costs
 
-Nothing extra, as far as I can measure. Containers bill for every 10 ms an instance is actually running [6], the same on both policies, so the question is whether either one keeps containers running longer. Cloudflare's GraphQL Analytics API has allocated memory, disk and CPU-seconds per container application per hour (`containersUsageAdaptiveGroups`), so I compared the old application's last two days with the new one's first 18 hours:
+Nothing extra, as far as I can measure. Containers bill for every 10 ms an instance is actually running [6], the same on both policies, so the question is whether either one keeps containers running longer. Cloudflare's GraphQL Analytics API has allocated memory, disk and CPU-seconds per container application per hour (`containersUsageAdaptiveGroups`), so I compared the old application's last two days with the new one's first 18 hours. Usage comes in whole hours, so the job counts differ slightly from the tables above:
 
 | | `default` (Dec 25–27) | `durable_object` (Dec 27–28) |
 |---|---|---|
