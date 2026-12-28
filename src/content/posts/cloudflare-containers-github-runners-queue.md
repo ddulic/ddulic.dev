@@ -1,5 +1,5 @@
 ---
-title: "Why My CI Jobs Sat Queued for 15 Minutes on Cloudflare Containers"
+title: "Why My CI Jobs Sat Queued for Up to 32 Minutes on Cloudflare Containers"
 published: 2026-12-28
 description: "How I cut GitHub Actions queue waits on Cloudflare Containers from up to 32 minutes to seconds: two bugs of mine, and a scheduling policy I never set."
 tags: [Cloudflare, CI/CD, DevOps]
@@ -17,7 +17,7 @@ Most of that wait turned out to be my fault, which is the good news, because my 
 - Two bugs were mine: a boot gate (the check that decides whether to start a container) that asked the wrong question, and runner names that collided.
 - Fixing them **cut the tail, not the median**. The typical job started in 17–19 s throughout. The p90, the wait that 1 job in 10 goes over, went from nearly 9 minutes to about 2 right after the fixes, and 45 s two weeks later. The worst went from 32 minutes to about 5.
 - The leftover wait came from **Cloudflare's `default` scheduling policy**. It keeps a small warm pool of about 5 container instances ready and grows it a minute or two after demand shows up, so big runs that landed after a quiet spell waited about 2 minutes. Jittered retries didn't move it.
-- Switching to the **`durable_object` policy**, where each Durable Object starts its own container, took cold starts from a median of 86 s to 0.6 s in a controlled test. In its first 18 hours of real traffic, a quiet holiday stretch, 9 in 10 jobs started within 11 s. `default` is deprecated anyway, but switching means a new container application.
+- Switching to the **`durable_object` policy**, where each Durable Object starts its own container, took cold starts from a median of 86 s to 0.6 s in a controlled test. In its first 18 hours of real traffic, a quiet holiday stretch, 9 in 10 jobs started within 11 s. It costs the same. `default` is deprecated anyway, but switching means a new container application.
 :::
 
 <!-- fig:queue -->
@@ -133,7 +133,7 @@ That's not my sweep. **Cloudflare refused the placement**, again and again, and 
 
 ## Whose limit, though?
 
-That error is less specific than it looks. The `@cloudflare/containers` library's own message for it says it's "likely because you have reached your max concurrent instance count", which for me was `"max_instances": 50`. A big run is 12–13 jobs plus whatever else happens to be running, nowhere near 50. "Cloudflare is out of machines" didn't fit either: the misses came in the same shape every time.
+That error is less specific than it looks. The `@cloudflare/containers` library's own message for it says it's "likely because you have reached your max concurrent instance count" [1], which for me was `"max_instances": 50`. A big run is 12–13 jobs plus whatever else happens to be running, nowhere near 50. "Cloudflare is out of machines" didn't fit either: the misses came in the same shape every time.
 
 The Containers API had a better answer. My container application reported this:
 
@@ -143,11 +143,11 @@ instances: 5
 health.instances: active 1, healthy 4
 ```
 
-The API describes `instances` as the "number of deployments to create", and it isn't fixed. I caught it at 20 one morning and back at 5 ten minutes later, and at 26 on a busy day, with no deploy or config change from me in between. So as far as I can tell, about 5 is a floor. Cloudflare keeps that many prepared while I'm quiet and grows the pool once demand shows up, a minute or two later. A big run takes the prepared ones in its first 20 seconds, and the rest wait for the pool to catch up.
+The API describes `instances` as "the initial number of deployments to create" [2], and it isn't fixed. I caught it at 20 one morning and back at 5 ten minutes later, and at 26 on a busy day, with no deploy or config change from me in between. So as far as I can tell, about 5 is a floor. Cloudflare keeps that many prepared while I'm quiet and grows the pool once demand shows up, a minute or two later. A big run takes the prepared ones in its first 20 seconds, and the rest wait for the pool to catch up.
 
-At this point it was a likely explanation, not a proven one. Cloudflare's docs only say it "prepares capacity for new instances" [1], not how many, and I couldn't find a documented way to ask for more.
+At this point it was a likely explanation, not a proven one. Cloudflare's docs only say it "prepares capacity for new instances" [3], not how many, and I couldn't find a documented way to ask for more.
 
-One more clue: I never set `scheduling_policy`, so my app ran on the `default` policy. Cloudflare's docs describe that as the Containers scheduler maintaining "the requested number of instances" [2], which sounded a lot like the pool I was seeing. `default` is also deprecated now, in favour of `durable_object`, where each Durable Object starts its own instance [3]. I'll come back to that.
+One more clue: I never set `scheduling_policy`, so my app ran on the `default` policy. Cloudflare's docs describe that as the Containers scheduler maintaining "the requested number of instances" [4], which sounded a lot like the pool I was seeing. `default` is also deprecated now, in favour of `durable_object`, where each Durable Object starts its own instance [5]. I'll come back to that.
 
 ## Quiet is slow
 
@@ -215,6 +215,21 @@ It isn't all instant, either. In a few 12-job bursts, 3 to 5 jobs still waited 2
 
 I also made the dispatch a little faster on the same day. The queue now waits at most a second to fill a batch (`"max_batch_timeout": 1`), and the fresh jobs in one batch are registered and started in parallel. Pool checks still run one at a time.
 
+## What it costs
+
+Nothing extra, as far as I can measure. Containers bill for every 10 ms an instance is actually running [6], the same on both policies, so the question is whether either one keeps containers running longer. Cloudflare's GraphQL Analytics API has allocated memory, disk and CPU-seconds per container application per hour (`containersUsageAdaptiveGroups`), so I compared the old application's last two days with the new one's first 18 hours:
+
+| | `default` (Dec 25–27) | `durable_object` (Dec 27–28) |
+|---|---|---|
+| Jobs | 2,861 | 606 |
+| Container time beyond the job itself | 9.0 s per job | 4.7 s per job |
+| Container time ÷ job time | 1.07 | 1.05 |
+| Cost per minute of job, at list prices | \$0.0028 | \$0.0028 |
+
+The cost per job dropped too, from \$0.0060 to \$0.0045, but that's the job mix: the median job ran 112 s before and 93 s after. Per minute of job, it's flat.
+
+Two things I expected to show up didn't. The warm pool on `default` never made it onto the bill: hours with no jobs have no usage at all, so those 5 instances were ready, not running. And the slot counter, the extra Durable Object that holds my cap of 50, takes two requests per job, about 1,200 over those 18 hours and 38 s of wall time in total. At Durable Objects' prices, that rounds to zero.
+
 # Takeaways
 
 - **Model runners as a pool**, not as one runner per job. A runner takes whatever matching job GitHub hands it, so gate on supply versus demand.
@@ -227,6 +242,9 @@ The queue went from "go make a coffee" to "barely noticeable", and the last two 
 
 Thanks for taking the time to read, and stay safe!
 
-- [1] [Containers architecture](https://developers.cloudflare.com/containers/platform-details/architecture/)
-- [2] [Wrangler containers commands](https://developers.cloudflare.com/workers/wrangler/commands/containers/)
-- [3] [Scheduling policies](https://developers.cloudflare.com/containers/configuration/scheduling-policy/)
+- [1] [`@cloudflare/containers` source, `container.ts`](https://github.com/cloudflare/containers/blob/a17055ca4f64b8f7fea6dfaa62dfb2c06a954a2b/src/lib/container.ts#L1187)
+- [2] [Containers API: create an application](https://developers.cloudflare.com/api/resources/containers/subresources/applications/methods/create/)
+- [3] [Containers architecture](https://developers.cloudflare.com/containers/platform-details/architecture/)
+- [4] [Wrangler containers commands](https://developers.cloudflare.com/workers/wrangler/commands/containers/)
+- [5] [Scheduling policies](https://developers.cloudflare.com/containers/configuration/scheduling-policy/)
+- [6] [Containers pricing](https://developers.cloudflare.com/containers/platform/pricing/)
