@@ -37,6 +37,9 @@ jobs:
       - name: Check katex renderer matches its stylesheet
         run: node scripts/check-katex.mjs
 
+      - name: Check prices are not rendered as math
+        run: node scripts/check-dollar-math.mjs
+
       - name: Run Astro Check
         run: pnpm astro check
 
